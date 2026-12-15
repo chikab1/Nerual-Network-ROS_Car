@@ -39,13 +39,16 @@ def single_steps():
             wheel = c.A @ [v-lag, w]
             current = np.full(4, .063 if v else 0.)
             c.reset(np.zeros(2), np.zeros(2))
+            window = np.tile(m.KVL42.row(current, np.repeat(wheel,2), np.zeros(4), battery),(8,1))
             start = time.perf_counter()
-            pwm, d = c.step(np.zeros(3), wheel, current, np.array([0., 0., 0., v, w]), [], battery)
+            pwm, d = c.step(np.zeros(3), wheel, current, np.array([0., 0., 0., v, w]), window, battery)
             ms = 1000 * (time.perf_counter() - start)
             check_output(pwm, d)
             refs[label] = np.asarray(d['current_reference'])
-            recovered = (.3*current.reshape(2, 2).mean(axis=1) +
-                         .7/9*(np.asarray(d['nu3']) - 19.5*wheel))
+            assert d['l3_model']=='kvl42'
+            recovered = (.3*window[-1,:4].reshape(2,2).mean(axis=1) + c.kvl.b*(
+                np.asarray(d['nu3'])-c.kvl.ke*window[-1,4:8].reshape(2,2).mean(axis=1)
+                -c.kvl.drop(window).reshape(2,2).mean(axis=1)))
             np.testing.assert_allclose(d['nominal_voltage_estimate'], battery*pwm/255.)
             np.testing.assert_allclose(recovered, d['current_step_target_a'], atol=1e-12)
             print(battery, label, 'ref_mA', np.round(refs[label]*1000, 3), 'PWM', pwm, 'ms', round(ms, 3))
@@ -113,4 +116,7 @@ if __name__ == '__main__':
         raise RuntimeError('Assertions must be enabled')
     np.seterr(divide='raise', invalid='raise', over='raise')
     single_steps()
-    simulate()
+    from bench_engine import run
+    result = run('A')
+    print(result)
+    assert result['frames']==2000 and result['kvl_frames']>=1997

@@ -301,30 +301,39 @@ class EngineTests(unittest.TestCase):
     def test_ghost_ramp_does_not_clip_motor_pwm(self):
         engine = self.ready()
         self.assertTrue(engine.start(4.05)[0])
-        ingest(engine, 82)
+        for k in range(82, 92):
+            ingest(engine, k)
+            self.assertEqual(engine.debug['control_mode'], 'PREHEAT')
+            np.testing.assert_array_equal(engine.pwm, [0, 0])
+        ingest(engine, 92)
         self.assertTrue(engine.startup_hold)
         np.testing.assert_array_equal(engine.pwm, np.zeros(2))
-        ingest(engine, 83)
+        ingest(engine, 93)
         self.assertTrue(engine.startup_hold)
         np.testing.assert_array_equal(engine.pwm, np.zeros(2))
-        ingest(engine, 84)
+        ingest(engine, 94)
         self.assertEqual(engine.state, "RUNNING")
         self.assertFalse(engine.startup_hold)
         self.assertGreaterEqual(engine.debug["reference"][3], 0.005)
         self.assertLess(engine.debug["reference"][3], 0.02)
         np.testing.assert_array_equal(engine.pwm, [5, 5])
         np.testing.assert_array_equal(engine.pwm, engine.debug["pwm"])
-        for seq in (85, 86, 87):
+        for seq in (95, 96, 97):
             ingest(engine, seq)
             self.assertEqual(engine.state, "RUNNING")
             np.testing.assert_array_equal(engine.pwm, engine.debug["pwm"])
         self.assertGreaterEqual(np.min(engine.pwm), 15)
 
-    def test_startup_hold_is_skipped_for_intentional_initial_lag(self):
+    def test_preheat_even_for_intentional_initial_lag(self):
         engine = self.ready()
         ingest(engine, 82, x=-0.2)
         self.assertTrue(engine.start(4.1)[0])
         self.assertFalse(engine.startup_hold)
+        for k in range(83, 93):
+            ingest(engine, k, x=-.2)
+            np.testing.assert_array_equal(engine.pwm, [0, 0])
+        ingest(engine, 93, x=-.2)
+        self.assertGreater(max(engine.pwm), 0)
 
     def test_initial_domain_rejected(self):
         engine = self.ready()
@@ -1190,14 +1199,16 @@ class HeadingBiasKalmanFilterTests(unittest.TestCase):
             startup_accel_mps2=ref_ctrl.config.startup_accel_mps2,
         )
         ref_ctrl.reset(np.zeros(2), np.zeros(2))
-        ref_history = deque(maxlen=1)
-        ref_history.append((np.zeros(2), 12.1))
-        start_tick = engine.start_tick
+        ref_history = deque(maxlen=8)
+        for k in range(82, 92):
+            ingest(engine, k)
+            ref_history.append(np.array([0.]*12 + [12.1], dtype=np.float32))
+        start_tick = engine.motion_tick
         startup_hold = True
 
         # Feed 60 moving frames with rtk_quality=4 and non-zero heading offset
         for step in range(1, 61):
-            k = 81 + step
+            k = 91 + step
             elapsed = ((50 * k - start_tick) & 0xFFFFFFFF) / 1000.0
             ref_pose, lin_d, ang_d = ref_ghost.sample_with_derivatives(elapsed)
             # Raw IMU yaw offset by +6 deg from reference; KF disabled -> must ignore RTK chord
@@ -1221,6 +1232,7 @@ class HeadingBiasKalmanFilterTests(unittest.TestCase):
             engine.ingest(tel, k * 0.05, rtk_quality=4)
 
             side_wheel = np.array([tel.wheel[:2].mean(), tel.wheel[2:].mean()])
+            ref_history.append(np.r_[tel.current,tel.wheel,np.zeros(4),tel.battery].astype(np.float32))
             if startup_hold and not ControlEngine._reference_requests_motion(ref_pose):
                 ref_ctrl.reset(
                     side_wheel,
@@ -1241,7 +1253,6 @@ class HeadingBiasKalmanFilterTests(unittest.TestCase):
                     angular_derivatives=ang_d,
                     linear_derivatives=lin_d,
                 )
-            ref_history.append((np.zeros(2), tel.battery))
             self.assertEqual(engine.state, "RUNNING")
             self.assertEqual(engine.yaw_kf.updates, 0)
             self.assertEqual(engine.debug["yaw_kf_bias_deg"], 0.0)

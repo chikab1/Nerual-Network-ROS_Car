@@ -29,6 +29,9 @@
 """
 
 import binascii
+import hashlib
+import io
+from pathlib import Path as FilePath
 import json
 import math
 import struct
@@ -1310,6 +1313,56 @@ def _auxiliary_rate_jet(state, gradient, nominal, output, sigma, damping, kind):
     ) / (sigma * sigma)
 
 
+class KVL42:
+    """Clean12 seed 42, RF/RB/LF/LB. No recurrent state across windows."""
+    WEIGHTS = '664b202f2b5e2fa29b99d8a0e93b5217f0d7bf756ec71b148a33dc00324e9fb0'
+    NORMALIZER = '195a2e4d760d088e5a4dbcd3796199e062977c2d3454e9c246390ce445ba6262'
+
+    def __init__(self, root=FilePath(__file__).resolve().parent / 'models'):
+        def checked(name, digest):
+            raw = (root / name).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise ValueError('KVL SHA-256 mismatch: ' + name)
+            return raw
+        norm = json.loads(checked('norm_clean12.json', self.NORMALIZER))
+        with np.load(io.BytesIO(checked('KVL_seed42.npz', self.WEIGHTS)), allow_pickle=False) as data:
+            self.w = dict(data)
+        for name, key in [('mean','mu'), ('std','sd')]:
+            if not np.array_equal(self.w[key], np.asarray(norm[name], np.float32)):
+                raise ValueError('KVL normalization mismatch')
+        self.b = self.w['b0'][::2].astype(float)
+        self.ke = self.w['ke'][::2].astype(float)
+
+    @staticmethod
+    def row(current, wheel, reported_pwm, battery):
+        duty = np.asarray(reported_pwm).reshape(2, 2).mean(axis=1) / 255.
+        raw = np.r_[current, wheel, duty*battery, duty, battery].astype(np.float32)
+        if raw.shape != (13,) or not np.isfinite(raw).all():
+            raise ControlFault('invalid_kvl_sample')
+        return raw
+
+    def drop(self, window):
+        if window.shape != (8,13) or not np.isfinite(window).all():
+            raise ControlFault('invalid_kvl_history')
+        w = self.w
+        x = (window - w['mu']) / w['sd']
+        h = np.zeros(33, np.float32)
+        cell = h.copy()
+        for row in x:
+            z = (row @ w['wi'].T + h @ w['wh'].T + w['bias']).reshape(4,33)
+            gates = 1 / (1 + np.exp(-np.clip(z, -80, 80)))
+            cell = gates[1]*cell + gates[0]*np.tanh(z[2])
+            h = gates[3]*np.tanh(cell)
+        return 1.5*np.tanh((h @ w['head'].T + w['hb'])/1.5)
+
+    def inverse(self, window, target):
+        i, speed = window[-1,:8].reshape(2,2,2).mean(axis=2)
+        voltage = (target - .3*i)/self.b + self.ke*speed + self.drop(window).reshape(2,2).mean(axis=1)
+        if not np.isfinite(voltage).all():
+            raise ControlFault('invalid_kvl_voltage')
+        return voltage
+
+
 class ThreeStageController:
     """只负责数值计算；串口、ROS 和按钮动作由下方运行区负责。"""
 
@@ -1341,9 +1394,15 @@ class ThreeStageController:
             raise ValueError('auxiliary_weight2 must be finite and positive')
         self.attempt = {}
         self.rbf = LoadRBF()
+        self.kvl = None if self.config.controller_mode == 4 else KVL42()
+        self.fifo = deque(maxlen=8)
         self.reset(np.zeros(2), np.zeros(2))
 
     def reset(self, wheel, current):
+        self.fifo.clear()
+        self._reset_dynamics(wheel, current)
+
+    def _reset_dynamics(self, wheel, current):
         """将估计器或控制器内部状态恢复到安全初始状态。"""
         self.eta1 = np.zeros(2)
         self.eta2 = np.zeros(2)
@@ -1557,8 +1616,10 @@ class ThreeStageController:
         voltage = battery * np.asarray(pwm) / 255.0
         return a * np.asarray(current) + np.repeat(b * voltage + c * np.asarray(wheel), 2)
 
-    def invert_current_step(self, current, wheel, target):
-        """同侧两电机共享电压，按单电机平均电流反解。"""
+    def invert_current_step(self, current, wheel, target, history=()):
+        if len(history) == 8:
+            return self.kvl.inverse(np.asarray(history, dtype=np.float32), target)
+        # Incomplete window only: retain the symmetric bench inverse.
         a, b, c = self.ci[0, :3]
         measured = np.asarray(current).reshape(2, 2).mean(axis=1)
         return (target - a * measured - c * wheel) / b
@@ -1576,7 +1637,7 @@ class ThreeStageController:
         angular_derivatives=(0.0, 0.0),
         linear_derivatives=(0.0, 0.0),
     ):
-        """以当前实测状态串联三级 BLF；history/future_reference 仅保留调用兼容。"""
+        """history ends with the current measured frame, never the pending command."""
         cfg, dt = self.config, self.config.dt_s
         self.attempt = {"stage": "input"}
         values = np.r_[pose, wheel, motor_current, reference, battery, angular_derivatives, linear_derivatives]
@@ -1655,7 +1716,7 @@ class ThreeStageController:
         )
         # 保留离散电流模型反解电压：这是控制目标换算，不是用预测值代替反馈。
         current_step_target = i_side + dt * desired_current_rate
-        nu3 = self.invert_current_step(motor_current, wheel, current_step_target)
+        nu3 = self.invert_current_step(motor_current, wheel, current_step_target, history)
         alpha3 = _sat_map(nu3 + self.eta3, battery,
                            self._saturation_mode(), cfg.saturation_gamma)
         # 电压换算：PWM = round(255*u/Vbattery)，硬限幅为 [-255, 255]。
@@ -1663,9 +1724,8 @@ class ThreeStageController:
             np.rint(255 * alpha3 / battery), -cfg.pwm_limit, cfg.pwm_limit
         )
         voltage = battery * pwm / 255.0
-        gradient3 = (
-            np.array([self.ci[:2, 1].mean(), self.ci[2:, 1].mean()]) / dt * z3 / b3
-        )
+        input_gain = self.kvl.b if len(history) == 8 else self.ci[::2, 1]
+        gradient3 = input_gain / dt * z3 / b3
 
         # 最后更新三组辅助状态，所有层检查通过后才提交本周期状态。
         # delta=nu+eta-output；output 使用本帧直接参考或实际命令电压，
@@ -1746,6 +1806,8 @@ class ThreeStageController:
             "nu2": nu2.tolist(),
             "nu3": nu3.tolist(),
             "nominal_voltage_estimate": voltage.tolist(),
+            "l3_model": "kvl42" if len(history) == 8 else "short_window_whitebox",
+            "l3_gain": (input_gain/dt).tolist(),
             "voltage_before_quantization": alpha3.tolist(),
             "wheel_error": z2.tolist(),
             "current_error": z3.tolist(),
@@ -1856,6 +1918,8 @@ class RecalibrationSession:
 # F. 控制状态机、启动条件与故障保护
 # ================================================================
 STARTUP_POSITION_TOLERANCE_M = 0.02
+PREHEAT_FRAMES = 10
+PREHEAT_MS = 500
 STARTUP_HEADING_TOLERANCE_RAD = 0.035
 STARTUP_RELEASE_SPEED_MPS = 0.005
 STARTUP_RELEASE_YAW_RATE_RADPS = 0.01
@@ -1877,6 +1941,8 @@ class ControlEngine:
         self.corrected, self.pwm = np.zeros(4), np.zeros(2)
         self.debug = {}
         self.start_tick, self.last_output_s = None, None
+        self.preheat_count = 0
+        self.motion_tick = None
         self.startup_hold = False
         self.history = deque(maxlen=1)  # 仅保留最新回报供诊断，不参与反馈计算。
         self.total_frames = self.sequence_gaps = self.skipped_host_frames = 0
@@ -1899,6 +1965,9 @@ class ControlEngine:
     def _advance_run(self, brake=True):
         # Called under the node state lock. A rapid restart cannot erase a brake.
         self.run_generation += 1
+        self.controller.fifo.clear()
+        self.preheat_count = 0
+        self.motion_tick = None
         self.pending_command = None
         self.last_pwm_sequence = None
         self.stop_pending |= brake
@@ -2097,6 +2166,8 @@ class ControlEngine:
             return False, "Stop before changing controller mode."
         if int(mode) not in range(len(CONTROLLER_MODES)):
             return False, "Invalid controller mode."
+        if int(mode) != 4 and self.controller.kvl is None:
+            self.controller.kvl = KVL42()
         self.controller.config = replace(self.controller.config, controller_mode=int(mode))
         self.controller.reset(np.zeros(2), np.zeros(2))
         return True, "Controller mode updated."
@@ -2145,6 +2216,11 @@ class ControlEngine:
         self.pwm = np.zeros(2)
         self.state = "RUNNING"
         return True, "Started at the stored ghost origin."
+
+    def ghost_elapsed(self, tick_ms):
+        if self.motion_tick is None:
+            return 0.0
+        return ((tick_ms - self.motion_tick) & 0xFFFFFFFF) / 1000.0
 
     def ingest(self, frame, now, rtk_quality=None):
         """消费一帧 MCU 数据，更新校零、航向滤波、历史、故障和三级控制输出。"""
@@ -2226,22 +2302,32 @@ class ControlEngine:
                 if np.max(np.abs(frame.pwm[[0, 2]] - frame.pwm[[1, 3]])) > 1:
                     raise ControlFault("same_side_applied_PWM_mismatch")
                 wheels = frame.wheel
+                row = None if self.controller.config.controller_mode == 4 else KVL42.row(
+                    self.corrected, wheels, frame.pwm, frame.battery)
+                fifo = self.controller.fifo
                 side_wheel = np.array([wheels[:2].mean(), wheels[2:].mean()])
                 measured_speed = float(side_wheel.mean())
                 target_speed = self.reference.speed
-                elapsed = ((frame.tick_ms - self.start_tick) & 0xFFFFFFFF) / 1000
+                preheating = self.motion_tick is None
+                elapsed = self.ghost_elapsed(frame.tick_ms)
                 reference, linear_derivatives, angular_derivatives = self.reference.sample_with_derivatives(elapsed)
                 control_pose = self.current_pose(frame)
                 self.controller.outer(control_pose, reference)
-                if self.startup_hold and not self._reference_requests_motion(reference):
-                    self.controller.reset(
-                        side_wheel,
-                        np.array([self.corrected[:2].mean(), self.corrected[2:].mean()]),
-                    )
+                if preheating or (self.startup_hold and not self._reference_requests_motion(reference)):
+                    if preheating:
+                        self.preheat_count += 1
+                        age = (frame.tick_ms - self.start_tick) & 0xFFFFFFFF
+                        if self.preheat_count >= PREHEAT_FRAMES and age >= PREHEAT_MS:
+                            self.motion_tick = frame.tick_ms
+                    else:
+                        self.controller._reset_dynamics(side_wheel, self.corrected.reshape(2, 2).mean(axis=1))
                     self.pwm = np.zeros(2)
                     self.debug = {
-                        "control_mode": "STARTUP_HOLD",
-                        "reason": "waiting_for_trajectory_motion",
+                        "control_mode": "PREHEAT" if preheating else "STARTUP_HOLD",
+                        "reason": "start_delay" if preheating else "waiting_for_trajectory_motion",
+                        "preheat_count": self.preheat_count,
+                        "nominal_voltage_estimate": [0., 0.],
+                        "nu3": [0., 0.],
                         "reference": reference.tolist(),
                         "pwm": self.pwm.tolist(),
                         "reference_ramp_active": elapsed < self.reference.ramp_s,
@@ -2250,6 +2336,8 @@ class ControlEngine:
                         **self.yaw_kf_tags(),
                     }
                     self.last_output_s = now
+                    if row is not None:
+                        fifo.append(row)
                     self.history.append(
                         (
                             np.array([frame.pwm[:2].mean(), frame.pwm[2:].mean()]),
@@ -2264,7 +2352,7 @@ class ControlEngine:
                     side_wheel,
                     self.corrected,
                     reference,
-                    list(self.history),
+                    [] if row is None else list(fifo)[-7:] + [row],
                     frame.battery,
                     yaw_rate=frame.yaw_rate,
                     angular_derivatives=angular_derivatives,
@@ -2275,6 +2363,8 @@ class ControlEngine:
                 self.debug["reference_ramp_active"] = elapsed < self.reference.ramp_s
                 self.debug["startup_measured_speed_mps"] = measured_speed
                 self.debug["startup_target_speed_mps"] = target_speed
+                if row is not None:
+                    fifo.append(row)
                 self.last_output_s = now
             except (ControlFault, ValueError, FloatingPointError) as exc:
                 self.fail(str(exc))
@@ -2314,7 +2404,7 @@ class ControlEngine:
             "fault": self.fault,
             "recalibration_phase": None if self.recalibration is None else self.recalibration.phase,
             "recalibration_request_id": None if self.recalibration is None else self.recalibration.request_id,
-            "startup_hold": self.startup_hold,
+            "startup_hold": self.startup_hold or (self.state == "RUNNING" and self.motion_tick is None),
             "startup_accel_mps2": self.controller.config.startup_accel_mps2,
             "saturation_mode": self.controller._saturation_mode(),
             "saturation_gamma": self.controller.config.saturation_gamma,
@@ -3189,7 +3279,7 @@ class RosControllerNode:
             desired_pwm = self.engine.pwm.copy()
             reference = None
             if self.engine.reference is not None and self.engine.start_tick is not None and frame is not None:
-                elapsed = ((frame.tick_ms - self.engine.start_tick) & 0xFFFFFFFF) / 1000.0
+                elapsed = self.engine.ghost_elapsed(frame.tick_ms)
                 reference = self.engine.reference.sample(elapsed)
 
         for event in fault_events:
