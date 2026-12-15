@@ -209,6 +209,53 @@ class Field(unittest.TestCase):
                     else:
                         field_entry.run(fake_app)
 
+    def test_real_path_sampling_cap_throttle_and_reset(self):
+        class FakeHeader:
+            def __init__(self):
+                self.stamp = None
+                self.frame_id = ""
+        class FakePath:
+            def __init__(self):
+                self.header = FakeHeader()
+                self.poses = []
+        class FakePoseStamped:
+            def __init__(self):
+                self.header = FakeHeader()
+                self.pose = types.SimpleNamespace(
+                    position=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                    orientation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+                )
+        for app in (whitebox, dual_nn):
+            node = self._make_dummy_node(app)
+            node.engine.state = 'RUNNING'
+            with patch.object(app, 'Path', FakePath, create=True), \
+                 patch.object(app, 'PoseStamped', FakePoseStamped, create=True):
+                node._reset_ghost_path()
+                self.assertEqual(node.real_path.header.frame_id, 'map')
+                self.assertEqual(node.ghost_path.header.frame_id, 'map')
+                published = []
+                # Feed 400 steps spaced 0.08 m apart (> REAL_PATH_MIN_DIST_M=0.065 m)
+                for k in range(400):
+                    p = FakePoseStamped()
+                    p.header.frame_id = 'map'
+                    p.pose.position.x = 0.08 * k
+                    p.pose.position.y = 0.0
+                    msg = node._prepare_real_path_publish_locked(float(k), k + 1, p)
+                    if msg is not None:
+                        published.append(msg)
+                # 400 steps at divider 10 -> 40 publishes (1 Hz on 10 Hz timer), capped at 320
+                self.assertEqual(len(published), 40)
+                self.assertEqual(len(node.real_path.poses), app.REAL_PATH_MAX_POSES)
+                self.assertEqual(len(published[-1].poses), app.REAL_PATH_MAX_POSES)
+                self.assertIsNot(published[-1].poses, node.real_path.poses)
+                # Stopping & resetting clears both paths cleanly
+                node.engine.state = 'DISARMED'
+                node._reset_ghost_path()
+                clear_msg = node._prepare_real_path_publish_locked(999.0, None, None)
+                self.assertIsNotNone(clear_msg)
+                self.assertEqual(len(clear_msg.poses), 0)
+                self.assertEqual(clear_msg.header.frame_id, 'map')
+
 
 if __name__=='__main__':
     unittest.main()

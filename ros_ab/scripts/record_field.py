@@ -7,7 +7,7 @@ import uuid
 
 NS = '/blf_three_layer_1027/'
 TOPICS = [NS + item for item in (
-    'controller_mode status debug motors motors_raw_current pwm pose telemetry_wire '
+    'controller_mode status debug motors motors_raw_current pwm pose real_path telemetry_wire '
     'control_trace fault_event timing serial_write_trace calibration imu_feedback '
     'yaw_feedback link_health pwm_ack parameter_updates parameter_descriptions'
 ).split()] + ['/ghost/pose','/ghost/twist','/ghost/path','/rosout','/rosout_agg']

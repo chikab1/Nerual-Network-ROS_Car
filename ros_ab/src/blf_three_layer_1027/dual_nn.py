@@ -2451,6 +2451,10 @@ CONTROL_PERIOD_S = 0.05
 MIN_AA57_INTERVAL_S = 0.010
 GHOST_PATH_MAX_POSES = 200
 GHOST_PATH_PUBLISH_DIVIDER = 10  # 10 Hz publish timer -> <= 1 Hz /ghost/path
+REAL_PATH_MAX_POSES = 320
+REAL_PATH_PUBLISH_DIVIDER = 10  # 10 Hz publish timer -> <= 1 Hz ~real_path
+REAL_PATH_MIN_DIST_M = 0.065
+VIS_FRAME_ID = "map"
 SERIAL_RETRY_S = 0.5
 SERIAL_READ_TIMEOUT_S = 0.02
 SERIAL_WRITE_TIMEOUT_S = 0.02
@@ -2496,10 +2500,15 @@ class RosControllerNode:
         self.latest_frame = None
         self.processed_sequence = None
         self.ghost_path = Path()
-        self.ghost_path.header.frame_id = "stm32_local"
+        self.ghost_path.header.frame_id = VIS_FRAME_ID
         self.ghost_last_sequence = None
         self.ghost_path_publish_counter = 0
         self.ghost_path_dirty = False
+        self.real_path = Path()
+        self.real_path.header.frame_id = VIS_FRAME_ID
+        self.real_last_sequence = None
+        self.real_path_publish_counter = 0
+        self.real_path_dirty = False
 
         initial_auxiliary_kind = int(rospy.get_param("~auxiliary_kind", 2))
         initial_controller_mode = int(rospy.get_param("~controller_mode", 0))
@@ -2577,6 +2586,7 @@ class RosControllerNode:
             "~motors_raw_current", JointState, queue_size=1
         )
         self.pose_pub = rospy.Publisher("~pose", PoseStamped, queue_size=1)
+        self.real_path_pub = rospy.Publisher("~real_path", Path, queue_size=1, latch=True)
         self.ghost_pose_pub = rospy.Publisher("/ghost/pose", PoseStamped, queue_size=1)
         self.ghost_twist_pub = rospy.Publisher("/ghost/twist", TwistStamped, queue_size=1)
         self.ghost_path_pub = rospy.Publisher("/ghost/path", Path, queue_size=1, latch=True)
@@ -2724,12 +2734,17 @@ class RosControllerNode:
         return TriggerResponse(*result)
 
     def _reset_ghost_path(self):
-        """清空上一次实验的参考轨迹，下一次 Start 从幽灵起点重新记录。"""
+        """清空上一次实验的参考与实车轨迹，下一次 Start 从幽灵起点重新记录。"""
         self.ghost_path = Path()
-        self.ghost_path.header.frame_id = "stm32_local"
+        self.ghost_path.header.frame_id = VIS_FRAME_ID
         self.ghost_last_sequence = None
         self.ghost_path_publish_counter = 0
         self.ghost_path_dirty = True
+        self.real_path = Path()
+        self.real_path.header.frame_id = VIS_FRAME_ID
+        self.real_last_sequence = None
+        self.real_path_publish_counter = 0
+        self.real_path_dirty = True
 
     def _snapshot_ghost_path_locked(self):
         """在持锁状态下创建 /ghost/path 浅拷贝，避免锁外发布发生竞争。"""
@@ -2737,6 +2752,52 @@ class RosControllerNode:
         snapshot.header = self.ghost_path.header
         snapshot.poses = list(self.ghost_path.poses)
         return snapshot
+
+    def _snapshot_real_path_locked(self):
+        """在持锁状态下创建 ~real_path 浅拷贝，避免锁外发布发生竞争。"""
+        snapshot = Path()
+        snapshot.header = self.real_path.header
+        snapshot.poses = list(self.real_path.poses)
+        return snapshot
+
+    def _prepare_real_path_publish_locked(self, stamp, frame_sequence, real_pose):
+        """按最小空间步长抽样并维护最多 320 点的 ~real_path，按 1 Hz 限频发布。"""
+        if not hasattr(self, "real_path"):
+            self.real_path = Path()
+            self.real_path.header.frame_id = VIS_FRAME_ID
+            self.real_last_sequence = None
+            self.real_path_publish_counter = 0
+            self.real_path_dirty = False
+        is_running = self.engine.state == "RUNNING"
+        if is_running and real_pose is not None:
+            if self.real_last_sequence != frame_sequence:
+                append_pose = not self.real_path.poses
+                if not append_pose:
+                    prev_p = self.real_path.poses[-1].pose.position
+                    cur_p = real_pose.pose.position
+                    append_pose = math.hypot(cur_p.x - prev_p.x, cur_p.y - prev_p.y) >= REAL_PATH_MIN_DIST_M
+                if append_pose:
+                    self.real_path.header.stamp = stamp
+                    pose_point = PoseStamped()
+                    pose_point.header = real_pose.header
+                    pose_point.pose = real_pose.pose
+                    self.real_path.poses.append(pose_point)
+                    if len(self.real_path.poses) > REAL_PATH_MAX_POSES:
+                        del self.real_path.poses[: len(self.real_path.poses) - REAL_PATH_MAX_POSES]
+                self.real_last_sequence = frame_sequence
+        self.real_path.header.stamp = stamp
+        if not is_running and self.real_path_dirty:
+            self.real_path_dirty = False
+            self.real_path_publish_counter = 1
+            return self._snapshot_real_path_locked()
+        if real_pose is None:
+            return None
+        publish_now = (self.real_path_publish_counter % REAL_PATH_PUBLISH_DIVIDER) == 0
+        self.real_path_publish_counter += 1
+        if not publish_now:
+            return None
+        self.real_path_dirty = False
+        return self._snapshot_real_path_locked()
 
     def _prepare_ghost_path_publish_locked(self, stamp, frame_sequence, ghost_pose):
         """维护最多 200 点的 /ghost/path 滑窗，并按 1 Hz 限频（非 RUNNING 清空立即发一次）。"""
@@ -2797,6 +2858,10 @@ class RosControllerNode:
         self.ghost_path_dirty = False
         self.ghost_path_publish_counter = 1
         self.ghost_path_pub.publish(self._snapshot_ghost_path_locked())
+        self.real_path_dirty = False
+        self.real_path_publish_counter = 1
+        if getattr(self, "real_path_pub", None) is not None:
+            self.real_path_pub.publish(self._snapshot_real_path_locked())
         self.new_command.set()
         rospy.logwarn("wait_gps_yaw_calibration: stopping first, then automatic straight calibration (~1 m); START blocked")
         return True, "GPS/YAW recalibration requested; chassis will drive straight. Wait for gps_yaw_calibration_ok, then current_zero_ok; set a NEW ghost origin."
@@ -3329,8 +3394,17 @@ class RosControllerNode:
                     if self.engine.state != "RUNNING" and self.ghost_path_dirty
                     else None
                 )
+                clear_real_path = (
+                    self._prepare_real_path_publish_locked(
+                        rospy.Time.now(), None, None
+                    )
+                    if self.engine.state != "RUNNING" and getattr(self, "real_path_dirty", False)
+                    else None
+                )
             if clear_path is not None:
                 self.ghost_path_pub.publish(clear_path)
+            if clear_real_path is not None and getattr(self, "real_path_pub", None) is not None:
+                self.real_path_pub.publish(clear_real_path)
             return
 
         stamp = rospy.Time.now()
@@ -3357,7 +3431,7 @@ class RosControllerNode:
 
         pose = PoseStamped()
         pose.header.stamp = stamp
-        pose.header.frame_id = "stm32_local"
+        pose.header.frame_id = VIS_FRAME_ID
         pose.pose.position.x = float(frame.pose[0])
         pose.pose.position.y = float(frame.pose[1])
         pose.pose.orientation.z = float(np.sin(frame.pose[2] / 2.0))
@@ -3368,7 +3442,7 @@ class RosControllerNode:
         if reference is not None:
             ghost_pose = PoseStamped()
             ghost_pose.header.stamp = stamp
-            ghost_pose.header.frame_id = "stm32_local"
+            ghost_pose.header.frame_id = VIS_FRAME_ID
             ghost_pose.pose.position.x = float(reference[0])
             ghost_pose.pose.position.y = float(reference[1])
             ghost_pose.pose.orientation.z = float(np.sin(reference[2] / 2.0))
@@ -3377,7 +3451,7 @@ class RosControllerNode:
 
             ghost_twist = TwistStamped()
             ghost_twist.header.stamp = stamp
-            ghost_twist.header.frame_id = "stm32_local"
+            ghost_twist.header.frame_id = VIS_FRAME_ID
             ghost_twist.twist.linear.x = float(reference[3])
             ghost_twist.twist.angular.z = float(reference[4])
             self.ghost_twist_pub.publish(ghost_twist)
@@ -3386,8 +3460,13 @@ class RosControllerNode:
             path_message = self._prepare_ghost_path_publish_locked(
                 stamp, frame.sequence, ghost_pose
             )
+            real_path_message = self._prepare_real_path_publish_locked(
+                stamp, frame.sequence, pose
+            )
         if path_message is not None:
             self.ghost_path_pub.publish(path_message)
+        if real_path_message is not None and getattr(self, "real_path_pub", None) is not None:
+            self.real_path_pub.publish(real_path_message)
 
     def shutdown(self):
         """关闭 ROS 时发送停止帧、退出线程并释放串口。"""
