@@ -1026,8 +1026,8 @@ DYNAMICS_LABEL = "l2_rbf_exact_g"
 class LoadRBF:
     """Estimate additional resisting force and moment, in N and N m."""
     centers = np.array([(v, w) for v in (-.25, 0., .25) for w in (-.30, 0., .30)])
-    gamma = np.array([.8, 1.2])
-    leak = .20
+    gamma = np.array([1., 1.5])
+    leak = .25
     radius = np.array([4., .35])
     widths = np.array([.20, .25])
     eps = .01
@@ -1135,6 +1135,7 @@ class ControllerConfig:
     auxiliary_sigma_v: float = 0.05
     auxiliary_sigma_w: float = 0.07
     auxiliary_damping2: float = 16.0
+    auxiliary_weight2: float = 10.0
     auxiliary_sigma2: float = 0.10
     auxiliary_damping3: float = 24.0
     auxiliary_sigma3: float = 1.0
@@ -1336,6 +1337,8 @@ class ThreeStageController:
         self.A = np.array([[1, self.config.track_m / 2], [1, -self.config.track_m / 2]])
         self.G = self.A @ np.diag(1. / NewtonNominal.inertia) @ NewtonNominal.P
         self.G_inv = np.linalg.inv(self.G)
+        if not np.isfinite(self.config.auxiliary_weight2) or self.config.auxiliary_weight2 <= 0:
+            raise ValueError('auxiliary_weight2 must be finite and positive')
         self.attempt = {}
         self.rbf = LoadRBF()
         self.reset(np.zeros(2), np.zeros(2))
@@ -1540,7 +1543,7 @@ class ThreeStageController:
         cfg = self.config
         eta2_dot = np.zeros(2) if cfg.controller_mode == 2 else np.array([
             _auxiliary_rate_value(
-                self.eta2[j], gradient2[j], nu2[j], alpha2[j],
+                self.eta2[j], gradient2[j] / cfg.auxiliary_weight2, nu2[j], alpha2[j],
                 cfg.auxiliary_sigma2, cfg.auxiliary_damping2, cfg.auxiliary_kind,
             ) for j in range(2)
         ])
@@ -1625,6 +1628,7 @@ class ThreeStageController:
         q2 = z2 / b2
         h = self.T.T @ q1
         model = NewtonNominal
+        # Only the eta2 vector field is weighted. L3 cancels the full physical gradient.
         gradient2 = self.G.T @ q2
         nu2, nu2_dot, load, load_dot, next_w, clipped = self._newton_reference(
             model, wheel, alpha1_jet, z2, b2, q2, h)
@@ -1680,7 +1684,7 @@ class ThreeStageController:
         )
         new_eta2 = update_aux(
             self.eta2,
-            gradient2,
+            gradient2 / cfg.auxiliary_weight2,
             nu2,
             current_reference,
             np.array([cfg.auxiliary_sigma2, cfg.auxiliary_sigma2]),
@@ -1695,6 +1699,7 @@ class ThreeStageController:
         )
         debug = {
             'l2_dynamics_mode': DYNAMICS_LABEL,
+            'auxiliary_weight2': cfg.auxiliary_weight2,
             'rbf_load': load.tolist(), 'rbf_load_dot': load_dot.tolist(),
             'rbf_weights_before': self.rbf.weights.tolist(), 'rbf_step_clipped': clipped,
             "saturation_mode": self._saturation_mode(),

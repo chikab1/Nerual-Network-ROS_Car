@@ -1,6 +1,22 @@
 # 物理输入矩阵与在线残差审查（2026-12-15）
 
-**实验未通过，禁止部署。** 以下行号对应实验分支 `ros_pi/control_app.py`。标称连续模型的交叉项已相消；实际 20 Hz 仿真在起步阶段越界。[四工况、首故障与消融](l2_exact_diagnostics.md)记录失效证据。文末附 v2.1 历史审查，不代表本分支验收。
+## 加权辅助系统
+
+以下推导采用正的常数权重 $\lambda_2$，仅改变第二级辅助能量及其向量场。记 $p_2=G^T q_2$，$\Delta_2=\nu_2+\eta_2-\alpha_2$，用 $k_\eta$ 表示二层阻尼。逐分量省略下标，取
+
+$$V_{\eta2}=\tfrac{\lambda_2}{2}\|\eta_2\|^2,\qquad \dot\eta=-k_\eta\eta-\frac{p}{\lambda_2}+\frac{\eta p\Delta}{\lambda_2(\eta^2+\sigma^2)}.$$
+
+由 $\alpha-\nu=\eta-\Delta$，合并输入与辅助能量导数：
+
+$$p(\alpha-\nu)+\lambda_2\eta\dot\eta=p\eta-p\Delta-\lambda_2 k_\eta\eta^2-\eta p+\frac{\eta^2p\Delta}{\eta^2+\sigma^2}=-\lambda_2k_\eta\eta^2-\frac{p\Delta\sigma^2}{\eta^2+\sigma^2}.$$
+
+因此 `control_app.py` 的 `_saturated_current_rate` 和 `new_eta2` 两处均传 $p_2/\lambda_2$；阻尼不缩放，L3 仍使用 $-B_3p_2$。原 L1→L2 交叉项、轮侧对角反馈、L2→L3 交叉项及饱和输入配对保持不变，RBF 仍取 $A^Tq_2$。下文第 3 节的二层阻尼贡献改成 $-\lambda_2 k_\eta\|\eta_2\|^2$，余项界形式不变。固定权重仅减小辅助状态的梯度激励，不缩小余项本身；不能据此忽略对紧集、离散保持和不变性的要求。
+
+`ros_pi/diagnose_l2_exact.py` 的 `weighted_identity()` 使用种子 20261215，每档 1000 组、每组左右两侧。z2 均匀取 ±0.40 m/s，名义电流 ±0.55 A、辅助状态 ±0.25 A，使用真实饱和函数及辅助向量场。权重 6/8/10/12/15 的最大绝对残差分别为 1.066e−14、7.106e−15、8.882e−15、1.066e−14、7.106e−15，均低于 1e−13。另校验了饱和后的解析辅助导数。该数值检验不覆盖任意接近障碍边界的浮点条件。
+
+## 基础推导与未加权实验（c776a08）
+
+以下行号对应 `c776a08` 的 `ros_pi/control_app.py`。未加权实验在起步阶段越界，见[首故障与消融](l2_exact_diagnostics.md)。文末附 v2.1 历史审查。
 
 ## 1. 误差、输入矩阵和解析导数
 

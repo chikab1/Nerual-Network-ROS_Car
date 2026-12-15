@@ -26,9 +26,10 @@ def grid():
 def factory(params, mode=0):
     if params is None:
         return bench.controller(None, mode)
-    k, kb, gv, gw, leak, k3 = params
+    k, kb, gv, gw, leak, k3 = params[:6]
+    weight = params[6] if len(params) == 7 else 1.
     c = m.ThreeStageController(m.ControllerConfig(controller_mode=mode, wheel_gain=k,
-                               wheel_blf_gain=kb, current_gain=k3))
+                               wheel_blf_gain=kb, current_gain=k3, auxiliary_weight2=weight))
     c.rbf.gamma, c.rbf.leak = np.array([gv, gw]), leak
     return c
 

@@ -547,9 +547,9 @@ class ControllerModeTests(unittest.TestCase):
     def test_proposed_040mps_limit_golden_frames(self):
         controller = self.make_controller(0)
         expected = (
-            ([6, 6], [0.297569333005106] * 2),
-            ([13, 13], [0.5932183745980979] * 2),
-            ([19, 19], [0.8897858760194985] * 2),
+            ([7, 7], [0.32994998353024485] * 2),
+            ([14, 14], [0.6590599779943325] * 2),
+            ([21, 21], [0.9878252205823604] * 2),
         )
         for speed, (golden_pwm, golden_nu3) in zip((0.02, 0.04, 0.06), expected):
             pwm, debug = controller.step(np.zeros(3), np.zeros(2), np.zeros(4),
@@ -1311,6 +1311,28 @@ class HeadingBiasKalmanFilterTests(unittest.TestCase):
 
 
 class RBFTests(unittest.TestCase):
+    def test_invalid_auxiliary_weight_rejected(self):
+        for value in (0., -1., np.nan, np.inf):
+            with self.assertRaisesRegex(ValueError, 'auxiliary_weight2'):
+                ThreeStageController(ControllerConfig(auxiliary_weight2=value))
+
+    def test_weight_scales_eta2_but_not_physical_l3_gradient(self):
+        for weight in (6., 10., 15.):
+            cfg = ControllerConfig(auxiliary_weight2=weight)
+            c = ThreeStageController(cfg)
+            c.eta2[:] = [.012, -.004]
+            _, d = c.step(np.zeros(3), np.array([.08, .07]), np.full(4, .04),
+                          np.array([0., 0., 0., .12, -.08]), [], 12.)
+            z, i = np.array(d['wheel_error']), np.array(d['current_error'])
+            p = c.G.T @ (z / (.60**2-z*z))
+            expected = auxiliary_update(np.array(d['eta2_before']), p/weight, d['nu2'],
+                d['current_reference'], np.full(2, cfg.auxiliary_sigma2), cfg.auxiliary_damping2, .05)
+            np.testing.assert_allclose(c.eta2, expected, atol=1e-13, rtol=0.)
+            b = .35**2 - i*i
+            actual = np.array(d['current_target_rate_a_s']) - d['current_reference_rate_a_s']
+            np.testing.assert_allclose(actual + cfg.current_gain*i + cfg.current_blf_gain*i/b,
+                                       -b*p, atol=1e-13, rtol=0.)
+
     def test_directional_derivative(self):
         net = control_app.LoadRBF()
         net.weights[:] = np.arange(18).reshape(9, 2)*.002

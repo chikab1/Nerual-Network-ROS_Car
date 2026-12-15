@@ -28,6 +28,35 @@ def identities():
     return worst.tolist()
 
 
+def weighted_identity():
+    rng = np.random.default_rng(20261215)
+    maxima = {}
+    for weight in (6., 8., 10., 12., 15.):
+        c = factory((*DEFAULT, weight))
+        cfg = c.config
+        sigma, damping = cfg.auxiliary_sigma2, cfg.auxiliary_damping2
+        worst = 0.
+        for _ in range(1000):
+            z = rng.uniform(-.4, .4, 2)
+            p = c.G.T @ (z / (.36-z*z))
+            nu = rng.uniform(-.55, .55, 2)
+            eta = c.eta2 = rng.uniform(-.25, .25, 2)
+            alpha = m._sat_map(nu+eta, .30, c._saturation_mode(), cfg.saturation_gamma)
+            delta = nu + eta - alpha
+            ed = np.array([m._auxiliary_rate_value(e, g/weight, n, a, sigma, damping, 2)
+                           for e, g, n, a in zip(eta, p, nu, alpha)])
+            lhs = p*(alpha-nu) + weight*eta*ed
+            rhs = -weight*damping*eta**2 - p*delta*sigma**2/(eta**2+sigma**2)
+            worst = max(worst, float(np.max(abs(lhs-rhs))))
+            rate = c._saturated_current_rate(nu, np.zeros(2), alpha, p)
+            slope = m._sat_slope(nu+eta, .30, c._saturation_mode(), cfg.saturation_gamma)
+            np.testing.assert_allclose(rate, slope*ed, atol=1e-13, rtol=0.)
+        if not worst < 1e-13:
+            raise AssertionError((weight, worst))
+        maxima[weight] = worst
+    return maxima
+
+
 def check_reference(mode):
     c = factory(DEFAULT, mode)
     c.rbf.weights[:] = np.random.default_rng(354).normal(scale=.02, size=(9, 2))
@@ -85,6 +114,7 @@ def ablate(old_eta, old_cross):
 
 
 if __name__ == '__main__':
+    print('weighted eta2 residuals:', weighted_identity())
     print('max cancellation errors:', identities())
     print('max reference rate errors:', [check_reference(mode) for mode in (0, 3)])
     for eta in (False, True):

@@ -15,9 +15,9 @@ from blf_three_layer_1027.control_app import (
 )
 
 
-def simulate(mode_id, path, offset=0.0, duration_s=10.0, config=None):
+def simulate(mode_id, path, offset=0.0, duration_s=10.0, config=None, controller=None):
     cfg = config or ControllerConfig(controller_mode=mode_id)
-    ctl = ThreeStageController(cfg)
+    ctl = controller if controller is not None else ThreeStageController(cfg)
     plant = GroundPlant()
     ghost = GhostReference(np.zeros(3), mode=path, speed=0.2, radius=2.5,
                            startup_accel_mps2=cfg.startup_accel_mps2)

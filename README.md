@@ -1,13 +1,29 @@
 # Nerual-Network-ROS_Car
 
-> **当前分支 `feat/l2-rbf-exact-lyapunov` 仅供离线诊断，未通过验收，禁止部署。** 2026-12-15：控制器标识 `l2_rbf_exact_g`。用 `G = A H⁻¹ P` 反解轮侧反馈和层间交叉项，L3 和辅助系统共用 `Gᵀq₂`。540 组中 0 组合格，四工况均在起步时失败。保持树莓派 v2.1。见[数学审查](docs/l2_rbf_stability_audit.md)、[三版本对照及故障分析](docs/l2_exact_diagnostics.md)、[扫描明细](docs/l2_exact_grid.csv)。
+## v2.2 加权辅助系统（2026-12-15）
+
+`feat/l2-rbf-exact-lyapunov` 使用物理矩阵 `G = A H⁻¹ P`。标识 `l2_rbf_exact_g`，debug 中记录 `auxiliary_weight2`。取 `V_eta2 = λ₂ ||η₂||² / 2`，解析导数和 RK4 使用 `Gᵀq₂/λ₂`，L3 交叉项使用完整 `Gᵀq₂`。见[数学审查](docs/l2_rbf_stability_audit.md)。未加权版 `c776a08` 的[起步失效与消融](docs/l2_exact_diagnostics.md)仅供历史比较。软件验收未运行电机，不能代替实车结果或离散稳定性证明。
+
+定稿 `λ₂=10, k₂=14, β₂=0.05, γ=(1,1.5), leak=0.25, k₃=15`。固定 20 Hz、轮距 0.2669 m、轮速与电流误差边界 0.60 m/s、0.35 A，单轮保护 0.65 A。四工况 87/160 合格，追加原核心测试的模式 0、3 纵向落后 0.30 m 静止起步后 48 组合格。先列 Pareto 候选，再按平均 RMSE、末 20 s 误差、PWM 差分 RMS、恢复时间归一化加权（50/20/10/20%，范围包含 v2.1）。[原始前五](docs/l2_weighted_top5.csv)均未通过追加测试。[复筛排名](docs/l2_weighted_screen.csv)第 5 组在前五中平均 RMSE 最低、偏置起步单轮峰值最低（0.6064 A，前三为 0.6446 A），因此采用该组。详见[全量数据](docs/l2_weighted_results.json)。
+
+|工况|v2.0 RMSE m|v2.1 RMSE m|v2.2 RMSE m|v2.2 最大绝对 z3 A|v2.2 超调 %|树莓派 step 中位/P95 ms|
+|---|---:|---:|---:|---:|---:|---:|
+|A 标称|0.04120|0.02717|0.02455|0.05693|2.55|11.05/11.18|
+|B 重载、死区|0.09252|0.05548|0.05241|0.16592|4.11|11.03/11.57|
+|C 低附着、死区|0.05347|0.03296|0.02777|0.08003|1.84|11.02/11.13|
+|D 阶跃|0.04563|0.03077|0.03011|0.10155|13.43|11.01/11.11|
+
+[三版本完整指标](docs/l2_weighted_comparison.csv)来自两个历史标签及当前参数。相对 v2.1，平均 RMSE 从 0.03660 降至 0.03371 m，末段均值从 0.03684 降至 0.03101 m，PWM 差分 RMS 从 0.9206 降至 0.8929，撤扰后与 A 位置差持续 ≤1 cm 的时间由 3.85 s 降为 0.15 s。B 的参考导数峰值从 1.667 增至 2.354 A/s，D 的位置峰值从 0.04359 增至 0.04541 m。两端单步 18/18、四工况 8000/8000、串口模拟 7/7、核心 58/58，ROS Noetic 正式路径导入通过。计时不含串口和 ROS 调度。
 
 在仓库根目录复现（Python 3、NumPy、两个历史 Git 标签；不初始化 ROS 或串口）：
 
 ```bash
 python -B ros_pi/diagnose_l2_exact.py
-python -B ros_pi/sweep_l2_exact.py --verify  # 默认诊断点失败，预期退出码 1
-python -B ros_pi/sweep_l2_exact.py --workers 12  # 重新生成扫描 CSV 和基线 JSON
+python -B ros_pi/sweep_l2_exact.py --verify
+python -B ros_pi/verify_whitebox.py
+python -B ros_pi/verify_serial_tx.py
+python -B ros_pi/sweep_l2_weighted.py --workers 12
+python -B ros_pi/screen_l2_offsets.py
 ```
 
 ## 以下仅适用于历史标签 v2.1-l2-online-rbf
@@ -106,5 +122,6 @@ REMOTE
 | 2026-12-15 | `v1.2-before-pure-whitebox` | `ecce35c4bea71ca03f7cb8a22ce6991c1817693f216ac632510d69a6006c88de` | 线上备份基线；本地串口 7/7 |
 | 2026-12-15 | `v2.0-pure-whitebox` | `5cab850d4a32e3566ad5d5374d1a6cf690ee1e38c68e5e6a6d57132888691ae0` | 本地和树莓派：18/18，闭环 2000/2000，串口 7/7，ROS 包单测 52/52；正式路径导入通过 |
 | 2026-12-15 | `v2.1-l2-online-rbf` | `66195f6a981bc4dac9682e35dfc134886a6c7aedf7b53a232f8a53f0059ee5af` | 两端 18/18、8000/8000、串口 7/7、核心 56/56；ROS 正式路径导入通过 |
+| 2026-12-15 | `v2.2-l2-rbf-exact-lyapunov` | `0551565461a3a34e5d074768b952e0dae1311066b581d6bdfc76cc683fadaee7` | 两端 18/18、8000/8000、串口 7/7、核心 58/58；ROS 正式路径导入通过 |
 
-先本地回归，再在树莓派候选目录复测。部署后核对哈希和 ROS 导入，更新本表。检查 `git diff --cached` 后执行 `git commit` 和 `git push origin feat/l2-online-rbf`；发布时推送对应标签。回退时取对应标签的主文件和配套测试，按原版本验证流程恢复。
+先本地回归，再在树莓派候选目录复测。部署后核对哈希和 ROS 导入，更新本表。检查 `git diff --cached` 后提交当前分支；发布时推送对应标签。回退时取对应标签的主文件和配套测试，按原版本验证流程恢复。
