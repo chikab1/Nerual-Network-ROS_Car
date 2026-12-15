@@ -1806,6 +1806,8 @@ class RecalibrationSession:
 # F. 控制状态机、启动条件与故障保护
 # ================================================================
 STARTUP_POSITION_TOLERANCE_M = 0.02
+PREHEAT_FRAMES = 10
+PREHEAT_MS = 500
 STARTUP_HEADING_TOLERANCE_RAD = 0.035
 STARTUP_RELEASE_SPEED_MPS = 0.005
 STARTUP_RELEASE_YAW_RATE_RADPS = 0.01
@@ -1827,6 +1829,8 @@ class ControlEngine:
         self.corrected, self.pwm = np.zeros(4), np.zeros(2)
         self.debug = {}
         self.start_tick, self.last_output_s = None, None
+        self.preheat_count = 0
+        self.motion_tick = None
         self.startup_hold = False
         self.history = deque(maxlen=1)  # 仅保留最新回报供诊断，不参与反馈计算。
         self.total_frames = self.sequence_gaps = self.skipped_host_frames = 0
@@ -1849,6 +1853,8 @@ class ControlEngine:
     def _advance_run(self, brake=True):
         # Called under the node state lock. A rapid restart cannot erase a brake.
         self.run_generation += 1
+        self.preheat_count = 0
+        self.motion_tick = None
         self.pending_command = None
         self.last_pwm_sequence = None
         self.stop_pending |= brake
@@ -2096,6 +2102,11 @@ class ControlEngine:
         self.state = "RUNNING"
         return True, "Started at the stored ghost origin."
 
+    def ghost_elapsed(self, tick_ms):
+        if self.motion_tick is None:
+            return 0.0
+        return ((tick_ms - self.motion_tick) & 0xFFFFFFFF) / 1000.0
+
     def ingest(self, frame, now, rtk_quality=None):
         """消费一帧 MCU 数据，更新校零、航向滤波、历史、故障和三级控制输出。"""
         self.diagnostic_frame = frame
@@ -2179,19 +2190,26 @@ class ControlEngine:
                 side_wheel = np.array([wheels[:2].mean(), wheels[2:].mean()])
                 measured_speed = float(side_wheel.mean())
                 target_speed = self.reference.speed
-                elapsed = ((frame.tick_ms - self.start_tick) & 0xFFFFFFFF) / 1000
+                preheating = self.motion_tick is None
+                elapsed = self.ghost_elapsed(frame.tick_ms)
                 reference, linear_derivatives, angular_derivatives = self.reference.sample_with_derivatives(elapsed)
                 control_pose = self.current_pose(frame)
                 self.controller.outer(control_pose, reference)
-                if self.startup_hold and not self._reference_requests_motion(reference):
-                    self.controller.reset(
-                        side_wheel,
-                        np.array([self.corrected[:2].mean(), self.corrected[2:].mean()]),
-                    )
+                if preheating or (self.startup_hold and not self._reference_requests_motion(reference)):
+                    if preheating:
+                        self.preheat_count += 1
+                        age = (frame.tick_ms - self.start_tick) & 0xFFFFFFFF
+                        if self.preheat_count >= PREHEAT_FRAMES and age >= PREHEAT_MS:
+                            self.motion_tick = frame.tick_ms
+                    else:
+                        self.controller.reset(side_wheel, self.corrected.reshape(2, 2).mean(axis=1))
                     self.pwm = np.zeros(2)
                     self.debug = {
-                        "control_mode": "STARTUP_HOLD",
-                        "reason": "waiting_for_trajectory_motion",
+                        "control_mode": "PREHEAT" if preheating else "STARTUP_HOLD",
+                        "reason": "start_delay" if preheating else "waiting_for_trajectory_motion",
+                        "preheat_count": self.preheat_count,
+                        "nominal_voltage_estimate": [0., 0.],
+                        "nu3": [0., 0.],
                         "reference": reference.tolist(),
                         "pwm": self.pwm.tolist(),
                         "reference_ramp_active": elapsed < self.reference.ramp_s,
@@ -2264,7 +2282,7 @@ class ControlEngine:
             "fault": self.fault,
             "recalibration_phase": None if self.recalibration is None else self.recalibration.phase,
             "recalibration_request_id": None if self.recalibration is None else self.recalibration.request_id,
-            "startup_hold": self.startup_hold,
+            "startup_hold": self.startup_hold or (self.state == "RUNNING" and self.motion_tick is None),
             "startup_accel_mps2": self.controller.config.startup_accel_mps2,
             "saturation_mode": self.controller._saturation_mode(),
             "saturation_gamma": self.controller.config.saturation_gamma,
@@ -3139,7 +3157,7 @@ class RosControllerNode:
             desired_pwm = self.engine.pwm.copy()
             reference = None
             if self.engine.reference is not None and self.engine.start_tick is not None and frame is not None:
-                elapsed = ((frame.tick_ms - self.engine.start_tick) & 0xFFFFFFFF) / 1000.0
+                elapsed = self.engine.ghost_elapsed(frame.tick_ms)
                 reference = self.engine.reference.sample(elapsed)
 
         for event in fault_events:

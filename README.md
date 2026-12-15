@@ -1,5 +1,7 @@
 # Nerual-Network-ROS_Car
 
+`v2.0.2-whitebox-hold05s`：保持 v2.0.1 控制律，START 后至少 10 个有效帧且 MCU 时间满 500 ms 才释放轨迹时钟，原五次缓启动保持不变。ROS 参考与控制同钟。运行 `python ros_pi/check_core.py`、`python ros_pi/verify_whitebox.py`、`python ros_pi/verify_serial_tx.py` 和 `python ros_pi/bench_engine.py` 可离线验证。下文为历次基线记录。
+
 `main` 的 `v2.0.1-exact-whitebox` 是论文的离线纯白盒消融基线。完整方案和树莓派部署版本为 `v2.2-l2-rbf-exact-lyapunov`。本次仅更新本地及 GitHub，未部署白盒。D 工况超调未达标，详见下表。
 
 ## 控制链路
