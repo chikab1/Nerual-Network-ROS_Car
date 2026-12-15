@@ -1,16 +1,19 @@
 """No ROS master, node initialization or device access required."""
 import ast
+import importlib
 import inspect
 import json
 from pathlib import Path
 import sys
+import threading
+import types
 import unittest
 from unittest.mock import patch, Mock
 import numpy as np
 
 root = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(root/'src'),str(root/'scripts')]
-from blf_three_layer_1027 import field_panel, whitebox, dual_nn, control_app
+from blf_three_layer_1027 import field_panel, field_entry, whitebox, dual_nn, control_app
 import record_field
 
 
@@ -81,6 +84,130 @@ class Field(unittest.TestCase):
             self.assertFalse(panel.controls[2].isEnabled())
             self.assertIsNone(panel.instance)
             panel.shutdown_plugin()
+
+    def _make_dummy_node(self, app):
+        node = object.__new__(app.RosControllerNode)
+        node.lock = threading.RLock()
+        node.new_command = threading.Event()
+        node.engine = app.ControlEngine(app.ThreeStageController())
+        node.ghost_path = None
+        node.ghost_last_sequence = None
+        node.ghost_path_publish_counter = 0
+        node.ghost_path_dirty = False
+        node.controller_mode_pub = Mock()
+        node.fault_pub = Mock()
+        node.hardware_output = False
+        node.recalibration = None
+        node.calibration_status = {}
+        node._reset_fault_locked = Mock(return_value=(True, 'ok'))
+        return node
+
+    def _base_config(self):
+        return dict(
+            active_version='tampered',
+            path_mode=3,
+            speed=0.20,
+            radius=2.5,
+            figure8_a=3.5,
+            figure8_b=1.5,
+            auxiliary_kind=2,
+            controller_mode=0,
+            saturation_mode='flattop',
+            saturation_gamma=8.0,
+            apply_parameters=False,
+            set_ghost_origin=False,
+            start_tracking=False,
+            stop_tracking=False,
+            reset_fault=False,
+        )
+
+    def test_active_version_and_stop_short_circuit(self):
+        rospy_stub = types.SimpleNamespace(
+            Time=types.SimpleNamespace(now=lambda: types.SimpleNamespace(to_sec=lambda: 123.0)),
+            loginfo=lambda *a, **k: None,
+            logwarn=lambda *a, **k: None,
+        )
+        for app in (whitebox, dual_nn, control_app):
+            node = self._make_dummy_node(app)
+            with patch.object(app, 'rospy', rospy_stub, create=True):
+                cfg = self._base_config()
+                out = node.configure(cfg, 0)
+                self.assertEqual(out['active_version'], app.ACTIVE_VERSION)
+
+                # Invalid gamma rejected via _restore_config still resets active_version
+                bad = self._base_config()
+                bad['saturation_gamma'] = -1.0
+                out_bad = node.configure(bad, 0)
+                self.assertEqual(out_bad['active_version'], app.ACTIVE_VERSION)
+
+                # Simultaneous stop_tracking=True & start_tracking=True must stop and NOT start
+                node.engine.state = 'RUNNING'
+                if hasattr(node.engine.controller, 'fifo'):
+                    node.engine.controller.fifo.append(np.zeros(13))
+                conflict = self._base_config()
+                conflict['stop_tracking'] = True
+                conflict['start_tracking'] = True
+                with patch.object(node.engine, 'start', side_effect=AssertionError('must not start when stop_tracking=True')):
+                    out_stop = node.configure(conflict, 0)
+                self.assertEqual(node.engine.state, 'DISARMED')
+                self.assertEqual(out_stop['active_version'], app.ACTIVE_VERSION)
+                self.assertFalse(out_stop['stop_tracking'])
+                self.assertFalse(out_stop['start_tracking'])
+                if hasattr(node.engine.controller, 'fifo'):
+                    self.assertEqual(len(node.engine.controller.fifo), 0)
+
+    def test_fault_event_carries_field_tags(self):
+        for app in (whitebox, dual_nn):
+            engine = app.ControlEngine(app.ThreeStageController())
+            engine.fail('unit_test_fault')
+            self.assertEqual(len(engine.fault_events), 1)
+            ev = engine.fault_events[-1]
+            self.assertEqual(ev['variant'], app.FIELD['variant'])
+            self.assertEqual(ev['version'], app.FIELD['version'])
+            self.assertTrue(ev['instance_id'])
+
+    def test_field_entry_zombie_and_per_key_params(self):
+        import tempfile
+        written = {}
+        class FakeMaster:
+            def __init__(self, _id): pass
+            def setParam(self, k, v): written[k] = v
+        fake_rosgraph = types.SimpleNamespace(Master=FakeMaster)
+        fake_rosnode_zombie = types.SimpleNamespace(
+            get_node_names=lambda: ['/blf_three_layer_1027'],
+            rosnode_ping=lambda name, max_count=1: False,
+        )
+        fake_rosnode_alive = types.SimpleNamespace(
+            get_node_names=lambda: ['/blf_three_layer_1027'],
+            rosnode_ping=lambda name, max_count=1: True,
+        )
+        fake_app = types.SimpleNamespace(ACTIVE_VERSION='B | v2.3_dual_nn (L2-RBF+L3-KVL)', main=Mock())
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(field_entry.Path, 'home', return_value=Path(td)), \
+                 patch.object(sys, 'argv', ['blf_dual_nn.py', '__name:=blf_three_layer_1027']), \
+                 patch.dict(sys.modules, {'rosnode': fake_rosnode_zombie, 'rosgraph': fake_rosgraph}):
+                if field_entry.fcntl is None:
+                    fake_fcntl = types.SimpleNamespace(flock=lambda *a: None, LOCK_EX=1, LOCK_NB=2)
+                    with patch.object(field_entry, 'fcntl', fake_fcntl):
+                        field_entry.run(fake_app)
+                else:
+                    field_entry.run(fake_app)
+            fake_app.main.assert_called_once()
+            self.assertIn('/blf_three_layer_1027/active_version', written)
+            self.assertNotIn('/blf_three_layer_1027', written)
+            self.assertEqual(written['/blf_three_layer_1027/hardware_output'], False)
+            self.assertEqual(written['/blf_three_layer_1027/path_mode'], 3)
+
+            with patch.object(field_entry.Path, 'home', return_value=Path(td)), \
+                 patch.object(sys, 'argv', ['blf_dual_nn.py', 'true']), \
+                 patch.dict(sys.modules, {'rosnode': fake_rosnode_alive, 'rosgraph': fake_rosgraph}):
+                with self.assertRaises(SystemExit):
+                    if field_entry.fcntl is None:
+                        fake_fcntl = types.SimpleNamespace(flock=lambda *a: None, LOCK_EX=1, LOCK_NB=2)
+                        with patch.object(field_entry, 'fcntl', fake_fcntl):
+                            field_entry.run(fake_app)
+                    else:
+                        field_entry.run(fake_app)
 
 
 if __name__=='__main__':

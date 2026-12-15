@@ -32,6 +32,7 @@ import binascii
 from blf_three_layer_1027 import field_meta
 
 FIELD = dict(variant='A', version='v2.0.2-whitebox-hold05s')
+ACTIVE_VERSION = "A | v2.0.2_whitebox"
 import json
 import math
 import struct
@@ -1929,6 +1930,7 @@ class ControlEngine:
             try:
                 frame = self.diagnostic_frame or self.latest
                 event = {
+                **FIELD, "instance_id": field_meta.INSTANCE,
                 "reason": str(reason), "monotonic_s": time.monotonic(),
                 "sequence": None if frame is None else frame.sequence,
                 "mcu_tick_ms": None if frame is None else frame.tick_ms,
@@ -2406,6 +2408,7 @@ class RosControllerNode:
         self._create_services()
         self.reconfigure = Server(TrackingConfig, self.configure)
         self.reconfigure.update_configuration(dict(
+            active_version=ACTIVE_VERSION,
             auxiliary_kind=initial_auxiliary_kind,
             controller_mode=initial_controller_mode,
             saturation_mode=initial_saturation_mode,
@@ -2481,11 +2484,17 @@ class RosControllerNode:
             "reset_fault",
         )
         with self.lock:
-            if config.get("stop_tracking", False) or (settings["mode"] == "stop" and
+            config["active_version"] = ACTIVE_VERSION
+            stop_requested = bool(config.get("stop_tracking", False))
+            if stop_requested or (settings["mode"] == "stop" and
                     self.engine.settings["mode"] != "stop" and not config.get("reset_fault", False)):
                 self.engine.stop()
                 rospy.logwarn("Dynamic Reconfigure action: emergency stop")
-            if config.get("reset_fault", False) and not config.get("stop_tracking", False):
+                if stop_requested:
+                    self.new_command.set()
+                    self._restore_config(config)
+                    return config
+            if config.get("reset_fault", False):
                 result = self._reset_fault_locked()
                 (rospy.loginfo if result[0] else rospy.logwarn)("Reset fault: %s", result[1])
             mode = str(config["saturation_mode"])
@@ -2536,6 +2545,7 @@ class RosControllerNode:
                         rospy.loginfo("Start tracking: %s", result[1])
                     else:
                         rospy.logwarn("Start tracking rejected: %s", result[1])
+            config["active_version"] = ACTIVE_VERSION
             for action in actions:
                 if action in config:
                     config[action] = False
@@ -2551,6 +2561,7 @@ class RosControllerNode:
         """当运行状态拒绝参数修改时把界面恢复为已生效配置。"""
         settings = self.engine.settings
         config.update(
+            active_version=ACTIVE_VERSION,
             path_mode=PATH_MODES.index(settings["mode"]),
             speed=settings["speed"],
             radius=settings["radius"],
