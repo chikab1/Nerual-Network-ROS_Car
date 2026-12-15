@@ -19,7 +19,7 @@ PLANT_CI = np.array([
 
 def check_output(pwm, debug):
     json.dumps(debug, default=m.json_default, allow_nan=False)
-    assert debug['l2_dynamics_mode'] == 'pure_whitebox'
+    assert debug['l2_dynamics_mode'] == 'l2_online_rbf'
     assert np.max(np.abs(pwm)) <= 255 and min(debug['barriers']) > 0
     assert np.max(np.abs(debug['current_reference'])) <= .30
 
@@ -56,13 +56,13 @@ def single_steps():
     print('18/18 PASS', flush=True)
 
 
-def b5_step(state, current):
+def b5_step(state, current, resistance=1., payload=0., drag=0., yaw=0.):
     x, y, th, v, w = state
     ir, il = current.reshape(2, 2).mean(axis=1)
     force, torque = 12.168*(ir+il), .095*12.168*(ir-il)
     for _ in range(50):
-        dv = (force - .05645*24.0345*math.tanh(v/.02) - .85588*v)/2.45
-        dw = (torque - .05601*24.0345*.05*math.tanh(w/.05) - .41038*w)/.016
+        dv = (force - resistance*(.05645*24.0345*math.tanh(v/.02) + .85588*v) - drag)/(2.45+payload)
+        dw = (torque - resistance*(.05601*24.0345*.05*math.tanh(w/.05) + .41038*w) + yaw)/.016
         x += .001*v*math.cos(th)
         y += .001*v*math.sin(th)
         th += .001*w

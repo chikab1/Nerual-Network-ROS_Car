@@ -1020,7 +1020,51 @@ class ControlFault(RuntimeError):
     pass
 
 
-DYNAMICS_LABEL = "pure_whitebox"
+DYNAMICS_LABEL = "l2_online_rbf"
+
+
+class LoadRBF:
+    """Estimate additional resisting force and moment, in N and N m."""
+    centers = np.array([(v, w) for v in (-.25, 0., .25) for w in (-.30, 0., .30)])
+    gamma = np.array([.8, 1.2])
+    leak = .20
+    radius = np.array([4., .35])
+    widths = np.array([.20, .25])
+    eps = .01
+
+    def __init__(self):
+        self.weights = np.zeros((9, 2))
+
+    def project(self, y):
+        w = self.weights
+        norms = np.linalg.norm(w, axis=0)
+        for j in range(2):
+            if norms[j] <= self.radius[j]:
+                continue
+            u = w[:, j] / norms[j]
+            t = min(1., (norms[j] - self.radius[j]) / self.eps)
+            radial = float(u @ y[:, j])
+            # C1 upper envelope of positive part near the tangent plane.
+            tol = 1e-9
+            outward = ((radial + tol)**2 / (4*tol) if abs(radial) < tol
+                       else max(0., radial))
+            y[:, j] -= t*t*(3.-2.*t)*outward*u
+        return y
+
+    def evaluate(self, body, rate, q_body, dt):
+        delta = (body - self.centers) / self.widths
+        phi = np.exp(-.5 * np.sum(delta*delta, axis=1))
+        phi_dot = -phi * (delta @ (rate / self.widths))
+        w = self.weights
+        dw = self.project(-phi[:, None] * (self.gamma * q_body) - self.leak*w)
+        load = w.T @ phi
+        load_dot = dw.T @ phi + w.T @ phi_dot
+        candidate = w + dt*dw
+        scale = np.maximum(1., np.linalg.norm(candidate, axis=0) / (self.radius + self.eps))
+        candidate /= scale
+        if not (np.isfinite(candidate).all() and np.isfinite(load_dot).all() and np.isfinite(load).all()):
+            raise ControlFault('rbf_nonfinite')
+        return load, load_dot, candidate, bool(np.any(scale > 1.))
 
 
 class NewtonNominal:
@@ -1293,6 +1337,7 @@ class ThreeStageController:
         )
         self.A = np.array([[1, self.config.track_m / 2], [1, -self.config.track_m / 2]])
         self.attempt = {}
+        self.rbf = LoadRBF()
         self.reset(np.zeros(2), np.zeros(2))
 
     def reset(self, wheel, current):
@@ -1301,6 +1346,7 @@ class ThreeStageController:
         self.eta2 = np.zeros(2)
         self.eta3 = np.zeros(2)
         self.pi_integral = np.zeros(2)
+        self.rbf.weights.fill(0.)
         self.wheel_reference = np.asarray(wheel, dtype=float).copy()
         self.current_reference = np.asarray(current, dtype=float).copy()
         # 只保存上一个成功计算的直接参考，用于导数；不作为本帧跟踪目标。
@@ -1481,8 +1527,9 @@ class ThreeStageController:
         err_dot = -self.T @ (cfg.wheel_gain * z_dot + cfg.wheel_blf_gain * q_dot)
         drag = model.drag(body)
         drag_dot = model.slope(body) * rate
-        ff = model.inertia * ref_rate + drag
-        ff_dot = model.inertia * ref_accel + drag_dot
+        load, load_dot, next_w, clipped = self.rbf.evaluate(body, rate, self.A.T @ q2, cfg.dt_s)
+        ff = model.inertia * ref_rate + drag + load
+        ff_dot = model.inertia * ref_accel + drag_dot + load_dot
         # 阻力差反馈在零误差时消失，抵消低速摩擦斜率造成的反向纠偏。
         fb = model.scale * gain * err + model.drag_feedback * (model.drag(ref) - drag)
         fb_dot = (model.scale * gain * err_dot + model.drag_feedback *
@@ -1493,7 +1540,7 @@ class ThreeStageController:
         # 第一层交叉项仍按原轮侧尺度注入，导数同步使用乘积法则。
         nu = split(ff + fb) - b2 * h / model.aux_gain
         nu_dot = split(ff_dot + fb_dot) - (b_dot * h + b2 * h_dot) / model.aux_gain
-        return nu, nu_dot
+        return nu, nu_dot, load, load_dot, next_w, clipped
 
     def _saturated_current_rate(self, nu2, nu2_dot, alpha2, gw, q2):
         cfg = self.config
@@ -1585,7 +1632,8 @@ class ThreeStageController:
         h = self.T.T @ q1
         model = NewtonNominal
         gw = model.aux_gain
-        nu2, nu2_dot = self._newton_reference(model, wheel, alpha1_jet, z2, b2, q2, h)
+        nu2, nu2_dot, load, load_dot, next_w, clipped = self._newton_reference(
+            model, wheel, alpha1_jet, z2, b2, q2, h)
         current_reference = _sat_map(nu2 + self.eta2, cfg.current_reference_limit_a,
                                      self._saturation_mode(), cfg.saturation_gamma)
         current_rate = self._saturated_current_rate(nu2, nu2_dot, current_reference, gw, q2)
@@ -1654,6 +1702,8 @@ class ThreeStageController:
         )
         debug = {
             'l2_dynamics_mode': DYNAMICS_LABEL,
+            'rbf_load': load.tolist(), 'rbf_load_dot': load_dot.tolist(),
+            'rbf_weights_before': self.rbf.weights.tolist(), 'rbf_step_clipped': clipped,
             "saturation_mode": self._saturation_mode(),
             "saturation_gamma": cfg.saturation_gamma,
             "state_prediction_enabled": False,
@@ -1712,6 +1762,7 @@ class ThreeStageController:
             "prediction_current": i_side.tolist(),
             "prediction_history": [],
         }
+        self.rbf.weights = next_w
         self.eta1, self.eta2, self.eta3 = new_eta1, new_eta2, new_eta3
         self.wheel_reference = wheel_reference.copy()
         self.current_reference = current_reference.copy()
@@ -2909,7 +2960,8 @@ class RosControllerNode:
                 "encoder_age_ms": frame.encoder_age_ms,
                 "link_health": dict(link_health),
                 "command_pwm": command_pwm.tolist(),
-                "debug": dict(debug, l2_dynamics_mode=DYNAMICS_LABEL),
+                "debug": dict(debug, l2_dynamics_mode=("kanayama_pi" if config.controller_mode == 4
+                                                       else DYNAMICS_LABEL)),
                 "attempt": dict(attempt),
                 "settings": dict(settings),
                 "config": asdict(config),

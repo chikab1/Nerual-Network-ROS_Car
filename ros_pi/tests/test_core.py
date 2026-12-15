@@ -547,9 +547,9 @@ class ControllerModeTests(unittest.TestCase):
     def test_proposed_040mps_limit_golden_frames(self):
         controller = self.make_controller(0)
         expected = (
-            ([6, 6], [0.2953777527809576] * 2),
-            ([13, 13], [0.5871999686734293] * 2),
-            ([19, 19], [0.8783094542437788] * 2),
+            ([6, 6], [0.297569333005106] * 2),
+            ([13, 13], [0.5932183745980979] * 2),
+            ([19, 19], [0.8897858760194985] * 2),
         )
         for speed, (golden_pwm, golden_nu3) in zip((0.02, 0.04, 0.06), expected):
             pwm, debug = controller.step(np.zeros(3), np.zeros(2), np.zeros(4),
@@ -1308,6 +1308,64 @@ class HeadingBiasKalmanFilterTests(unittest.TestCase):
             self.assertIn(key, last)
         self.assertGreater(last["yaw_kf_updates"], 0)
         self.assertLess(last["yaw_kf_bias_deg"], 0.0)
+
+
+class RBFTests(unittest.TestCase):
+    def test_directional_derivative(self):
+        net = control_app.LoadRBF()
+        net.weights[:] = np.arange(18).reshape(9, 2)*.002
+        s, rate = np.array([.14, -.08]), np.array([-.1, .32])
+        load, derivative, candidate, clipped = net.evaluate(s, rate, np.array([.1, -.04]), .05)
+        self.assertFalse(clipped)
+        def out(t):
+            phi = np.exp(-.5*np.sum(((s+t*rate-net.centers)/net.widths)**2, axis=1))
+            return (net.weights + t*(candidate-net.weights)/.05).T @ phi
+        np.testing.assert_allclose(load, out(0))
+        np.testing.assert_allclose(derivative, (out(1e-6)-out(-1e-6))/2e-6, atol=1e-9)
+
+    def test_discrete_ball_near_boundary(self):
+        net = control_app.LoadRBF()
+        q = .599/(.6**2-.599**2)
+        for sign in (1., -1.)*20:
+            _, _, weights, clipped = net.evaluate(np.zeros(2), np.zeros(2),
+                                                  sign*q*np.array([1., .13345]), .05)
+            self.assertTrue(clipped)
+            self.assertTrue(np.all(np.linalg.norm(weights, axis=0) <= net.radius+net.eps+1e-12))
+            net.weights = weights
+            projected = net.project(weights.copy())
+            self.assertTrue(np.all(np.sum(projected*weights, axis=0) < 1e-10))
+
+    def test_fault_and_reset(self):
+        c = ThreeStageController()
+        args = (np.zeros(3), np.zeros(2), np.zeros(4), np.array([0.,0.,0.,.05,0.]), [], 12.)
+        c.step(*args)
+        before = c.rbf.weights.copy()
+        self.assertTrue(before.any())
+        args[2][:] = .55
+        with self.assertRaisesRegex(ControlFault, 'current_BLF_boundary'):
+            c.step(*args)
+        np.testing.assert_array_equal(before, c.rbf.weights)
+        c.reset(np.zeros(2), np.zeros(2))
+        self.assertFalse(c.rbf.weights.any())
+
+    def test_five_modes_and_body_gradient(self):
+        for mode in range(5):
+            pair = [ThreeStageController(ControllerConfig(controller_mode=mode)) for _ in range(2)]
+            for k in range(10):
+                results = []
+                for sign, c in zip((1,-1), pair):
+                    ref = np.array([0.,0.,0.,.12 if k else 0.,sign*.16 if k>3 else 0.])
+                    u, d = c.step(np.zeros(3), np.zeros(2), np.zeros(4),ref,[],12.)
+                    results.append(u)
+                    if k == 0:
+                        np.testing.assert_array_equal(u, [0.,0.])
+                    if k == 1 and mode < 4:
+                        z = np.asarray(d['wheel_error'])
+                        q = z/(.36 if mode==3 else .36-z*z)
+                        np.testing.assert_allclose(c.rbf.weights[4], -.05*c.rbf.gamma*(c.A.T@q), atol=1e-14)
+                    if mode == 4:
+                        self.assertFalse(c.rbf.weights.any())
+                np.testing.assert_array_equal(results[0], results[1][::-1])
 
 
 if __name__ == "__main__":
