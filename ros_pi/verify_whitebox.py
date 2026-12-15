@@ -19,7 +19,7 @@ PLANT_CI = np.array([
 
 def check_output(pwm, debug):
     json.dumps(debug, default=m.json_default, allow_nan=False)
-    assert debug['l2_dynamics_mode'] == 'l2_online_rbf'
+    assert debug['l2_dynamics_mode'] == 'l2_rbf_exact_g'
     assert np.max(np.abs(pwm)) <= 255 and min(debug['barriers']) > 0
     assert np.max(np.abs(debug['current_reference'])) <= .30
 

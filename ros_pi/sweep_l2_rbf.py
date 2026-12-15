@@ -29,10 +29,10 @@ def controller(params, mode=0):
     return c
 
 
-def symmetry(params):
+def symmetry(params, factory=controller):
     error = 0.
     for mode in range(5):
-        l, r = controller(params, mode), controller(params, mode)
+        l, r = factory(params, mode), factory(params, mode)
         for k in range(14):
             v = 0. if k < 2 else .12
             yaw = 0. if k < 6 else .16
@@ -47,8 +47,8 @@ def symmetry(params):
     return float(error)
 
 
-def run(case, params):
-    c = controller(params)
+def run(case, params, factory=controller, diagnostic=None):
+    c = factory(params)
     state, i = np.zeros(5), np.zeros(4)
     resistance = dict(A=1., B=1.5, C=.6, D=1.)[case]
     dead = np.array([.25, .8, .25, .55]) if case in 'BC' else 0.
@@ -57,22 +57,36 @@ def run(case, params):
     for k, (ref, linear, angular) in enumerate(path()):
         wheel = c.A @ state[3:]
         tic = time.perf_counter()
-        pwm, d = c.step(state[:3], wheel, i, ref, [], 12., linear_derivatives=linear,
-                        angular_derivatives=angular)
+        try:
+            pwm, d = c.step(state[:3], wheel, i, ref, [], 12., linear_derivatives=linear,
+                            angular_derivatives=angular)
+        except m.ControlFault as exc:
+            if diagnostic is not None:
+                diagnostic.update(frame=k, fault=str(exc), attempt=c.attempt)
+            raise
         times.append(1000*(time.perf_counter()-tic))
         rate = d['current_reference_rate_a_s']
         if k < 3 and ref[3] < .005:
             c.reset(wheel, np.zeros(2))
-            if params is not None:
+            if params is not None and factory is controller:
                 assert (*c.rbf.gamma, c.rbf.leak, *c.rbf.radius, *c.rbf.widths) == tuple(params)
             pwm, rate = np.zeros(2), np.zeros(2)
         drive = np.repeat(pwm, 2)
         voltage = np.sign(drive)*np.maximum(0., abs(12.*drive/255.) - dead)
         i = a*i + b*voltage + coeff*np.repeat(wheel, 2) + g*np.sign(drive) + bias
-        if max(abs(i)) > .65 or not np.isfinite(i).all() or min(d['barriers']) <= 0:
-            raise m.ControlFault('plant_limit_frame_%d' % k)
+        if diagnostic is not None:
+            diagnostic.update(frame=k, last=d, amps=max(abs(i)),
+                              peak_rate=max(diagnostic.get('peak_rate',0.),max(np.abs(rate))))
+            if 'trace' in diagnostic:
+                diagnostic['trace'].append(d)
+        if not np.isfinite(i).all():
+            raise m.ControlFault('nonfinite_current')
+        if max(abs(i)) > .65:
+            raise m.ControlFault('individual_current_over_0.65A')
+        if min(d['barriers']) <= 0:
+            raise m.ControlFault('nonpositive_barrier')
         rows.append([np.linalg.norm(state[:2]-ref[:2]), max(abs(i)), max(np.abs(d['current_error'])),
-                     min(d['barriers']), d['rbf_step_clipped']])
+                     min(d['barriers']), d.get('rbf_step_clipped', False)])
         rates.append(rate)
         pwms.append(pwm)
         step = case == 'D' and 700 <= k < 1300

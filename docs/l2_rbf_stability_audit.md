@@ -1,4 +1,66 @@
-# 二层在线残差审查（2026-12-15）
+# 物理输入矩阵与在线残差审查（2026-12-15）
+
+**实验未通过，禁止部署。** 以下行号对应实验分支 `ros_pi/control_app.py`。标称连续模型的交叉项已相消；实际 20 Hz 仿真在起步阶段越界。[四工况、首故障与消融](l2_exact_diagnostics.md)记录失效证据。文末附 v2.1 历史审查，不代表本分支验收。
+
+## 1. 误差、输入矩阵和解析导数
+
+L1070–1125、1333–1338：右侧在前，$s=(v,\omega)^T$，轮侧线速度 $w=As$，$A$ 的两行为 $(1,\pm0.13345)$，$T=A^{-1}$。$i$ 为同侧两电机平均电流。设 $H\dot s=Pi-f(s)-d$，$H=\mathrm{diag}(2.45,0.016)$，$P=27.3\begin{bmatrix}1&1\\0.095&-0.095\end{bmatrix}$。0.095 m 是物理力臂，等效全轮距仍为 0.2669 m。
+
+$$G=AH^{-1}P=\begin{bmatrix}32.774268&-10.488554\\-10.488554&32.774268\end{bmatrix},\qquad \lambda(G)=(22.285714,43.262822).$$
+
+以下在固定角度分支内讨论模式 0。$\alpha_j=\nu_j+\eta_j-\Delta_j$ 是实际施加的各层输入（第三级含量化），$z_2=w-A\alpha_1$，$z_3=i-\alpha_2$，不可再减一次辅助状态。令 $B_j=\mathrm{diag}(r_j^2-z_{j,l}^2)$，$q_j=B_j^{-1}z_j$，$r_2=0.60$、$r_3=0.35$。用 $\beta_j$ 表示 BLF 反馈增益，与边界区分。模式 1 换饱和函数；模式 2 关闭辅助系统，不能套用辅助抵消；模式 3 用二次势能和常分母；模式 4 绕过 L2/L3。
+
+L1360–1418、1450–1549：$\rho=0.60^2-e_x^2-e_y^2$，$p_1=(-e_x/\rho,-\sin(e_\theta/2)/k_y)^T$，$h=T^Tp_1$。记 $F=H\dot\alpha_1+f(s)+\hat d$，则
+
+$$\nu_2=P^{-1}F-G^{-1}(k_2z_2+\beta_2q_2+B_2h),$$
+$$\dot\nu_2=P^{-1}\dot F-G^{-1}(k_2\dot z_2+\beta_2\dot q_2+\dot B_2h+B_2\dot h).$$
+
+这里 $\dot B_2=\mathrm{diag}(-2z_{2,l}\dot z_{2,l})$（模式 3 为零），$\dot q_2=B_2^{-1}(\dot z_2-\dot B_2q_2)$，$\dot\alpha_2=\mathrm{sat}'(\nu_2+\eta_2)(\dot\nu_2+\dot\eta_2)$。$B_2$ 不能移到 $G^{-1}$ 左侧。L1625–1694 的辅助导数、RK4 更新及 L3 交叉项共用 $p_2=G^Tq_2$。
+
+## 2. 连续标称抵消与实际剩余项
+
+取 $V_1=-\tfrac12\log(1-\|e_p\|^2/0.60^2)+2(1-\cos(e_\theta/2))/k_y$，$V_j=-\tfrac12\sum_l\log(1-z_{j,l}^2/r_j^2)$，$j=2,3$。设 $d=W_*^T\phi+\epsilon_d$，$\tilde W=\hat W-W_*$，$q_b=A^Tq_2$。把电流一步差分视为等效速率，$J_i=\mathrm{diag}(b_R,b_L)/T_s$，$p_3=J_i^Tq_3$。$E_j$ 收集未建模的加速度、参考导数和电流速率误差在各梯度上的投影，不含已显式列出的项。逐层代入得：
+
+$$\dot V_1=-k_xp_{1,v}^2-k_\theta k_y p_{1,\omega}^2+h^Tz_2+p_1^T(\eta_1-\Delta_1)+E_1,$$
+$$\dot V_2=-h^Tz_2-k_2 q_2^Tz_2-\beta_2\|q_2\|^2+q_2^TGz_3+p_2^T(\eta_2-\Delta_2)+q_b^TH^{-1}(\tilde W^T\phi-\epsilon_d)+E_2,$$
+$$\dot V_3=-q_2^TGz_3-k_3 q_3^Tz_3-\beta_3\|q_3\|^2+p_3^T(\eta_3-\Delta_3)+E_3.$$
+
+L1 的横向参考项因 $2\sin(e_\theta/2)\cos(e_\theta/2)=\sin e_\theta$ 抵消。$q_2^TB_2h=z_2^Th$，$q_3^TB_3G^Tq_2=q_2^TGz_3$，两处交叉项均为零。轮侧反馈只留下 $-\sum_l(k_2/B_{2,ll}+\beta_2/B_{2,ll}^2)z_{2,l}^2$，在 BLF 域内对非零 $z_2$ 严格为负，无需两侧分母相同。这些是标称代数恒等式。仿真被控对象的质量、有效驱动力系数和电气模型失配仍属于 $E_j$ 或 $\epsilon_d$，不能将该等式解释为实际离散闭环的全局负定性。
+
+L1026–1067：$\hat d=\hat W^T\phi$，$\dot{\hat d}=\dot{\hat W}^T\phi+\hat W^T\dot\phi$。若各常值理想权重在内球内，平滑投影仅扣除非负的向外径向分量，故 $\tilde W_l^T(\mathrm{Proj}(Y_l)-Y_l)\le0$，其中 $Y_l=-\gamma_l\phi q_{b,l}-\ell\hat W_l$。令 $V_W=\sum_l\|\tilde W_l\|^2/(2\gamma_l H_{ll})$，则
+
+$$\dot V_W\le-q_b^TH^{-1}\tilde W^T\phi+\sum_l\frac{\ell}{2\gamma_l H_{ll}}(\|W_{*,l}\|^2-\|\tilde W_l\|^2).$$
+
+匹配项抵消，逼近误差和泄漏常数保留。理想权重时变时还须界定 $-\tilde W_l^T\dot W_{*,l}/(\gamma_l H_{ll})$。
+
+## 3. 光滑辅助系统与 SGUUB 的充分条件
+
+L1156–1195：逐通道取 $V_\eta=\sum\eta^2/2$，$\dot\eta=-d_\eta\eta-p+\eta p\Delta/(\eta^2+\sigma^2)$。故
+
+$$p(\eta-\Delta)+\eta\dot\eta=-d_\eta\eta^2+r,\qquad r=-p\Delta\frac{\sigma^2}{\eta^2+\sigma^2}.$$
+
+该余项可正可负，$\eta=0$ 时不能用缩小 $\sigma$ 使其一致趋零。取一个与各障碍边界、角度分支切口保持正距离的紧集 $K$，参考及所需导数、电池电压和外扰有界。在此集内由连续性及有界量化误差可求 $|\Delta_l|\le D_l(K)$；对任意 $\delta_j>0$，第 j 层各通道满足
+
+$$\sum_l |r_{jl}|\le\tfrac{\delta_j}{2}\|p_j\|^2+\tfrac{1}{2\delta_j}\sum_l D_{jl}^2.$$
+
+令 $a_1=\min(k_x,k_\theta k_y)$。取 $\delta_1/2<a_1$、$\delta_2\|G\|_2^2/2<\beta_2$、$\delta_3\|J_i\|_2^2/2<\beta_3$，预留正裕量给 $E_j$ 和 $\|q_2\|\|AH^{-1}\|\|\epsilon_d\|$ 的 Young 界。在这些误差界成立时，五部分相加得
+
+$$\dot V\le-c_1\|p_1\|^2-\sum_{j=2,3}(k_j q_j^T z_j+c_j\|q_j\|^2)-\sum d_\eta\eta^2-\sum_l\frac{\ell\|\tilde W_l\|^2}{2\gamma_l H_{ll}}+C_K.$$
+
+$C_K$ 包含上述各常数，可能很大。$p_1$ 不直接惩罚纯横向误差，不能据此直接写成 $-cV+C_K$。需要另证可检测性或构造严格化函数，并对给定初始紧集找到包含它的子水平集及容纳采样间轨迹的外层紧集，验证内向性、整个周期不出域、最终界落在该子水平集内。对所要求的每个初始紧集都能满足这些条件才有半全局结论。仅假定状态有界来证明有界属于循环论证。
+
+## 4. 采样、加速度与可证范围
+
+- L1092–1104：保持电流、局部线性化阻力，$x=T_s f'_l/H_{ll}\ge0$，平均加速度等于名义瞬时值乘 $F(x)=\int_0^1e^{-ux}du$。$0\le1-F(x)\le\min(1,x/2)$，小量分支 $1-x/2$ 的误差不超过 $x^2/6$。零偏航时衰减率约 112.66/s，$x=5.63$、$F\approx0.177$，差异不可忽略。若真实加速度变化率界为 $J$，真实周期均值与起始瞬时值之差不超过 $JT_s/2$；模型均值与真实均值的偏差须另计。阶跃跨越时需加入跳幅界。
+- 辅助 RK4 每周期十个子步，冻结的是梯度、名义输入、实际输出，子步重算 $\Delta$。光滑紧集内积分误差为 $O(T_s(T_s/10)^4)$，输入冻结误差一般仍为 $O(T_s^2)$。无额外削顶时电压舍入误差不超过 $V_{bat}/510$。量化、饱和及电气离散模型失配不得一概计为二阶小量。
+- 欧拉更新对 $V_W$ 多出 $T_s^2\|\dot{\hat W}_l\|^2/(2\gamma_l H_{ll})$。外球投影到含理想权重的闭凸球，距该权重不增；一旦截断，连续解析导数不再描述实际增量。接近 BLF 边界时梯度及 Hessian 无统一上界。
+- 若紧集上状态增量为 $T_sf+e$，$\|e\|\le L T_s^2$，$\|f\|\le F_0$，梯度、Hessian 范数上界分别为 $D_1,D_2$，则 Taylor 余量及局部误差合计不超过 $T_s^2[D_1L+D_2(F_0+LT_s)^2/2]$。此界须在整个连线上有效；实际跳变或非光滑项需先独立计入。若最终证得 $V_{k+1}-V_k\le-T_scV_k+T_s C_K+T_s^2 C_d$ 且 $0<cT_s<1$，则 $\limsup V_k\le(C_K+T_s C_d)/c$。当前 50 ms 结果已越界，**上述条件未建立，不宣称 SGUUB 或前向不变性**。
+
+下一轮可独立研究 $V_{\eta2}=\lambda\|\eta_2\|^2/2$，同时把 $-p_2$ 与 $\eta_2p_2\Delta_2/(\eta_2^2+\sigma_2^2)$ 除以同一个 $\lambda>0$，保留 $p_2=G^Tq_2$ 和 L3 交叉项。此时阻尼贡献为 $-\lambda d_\eta\eta_2^2$，残差形式不变。须同步更新解析导数与 RK4 并重新验证；本实验未采用此改法。
+
+---
+
+# 附录：v2.1 历史审查（不适用于当前实验版）
 
 行号均对应 `v2.0-pure-whitebox` 的 `ros_pi/control_app.py`（c78865e），可用 `git show v2.0-pure-whitebox:ros_pi/control_app.py` 复核。审查对象为给定设计及代码，不假定存在未提供的论文假设。
 

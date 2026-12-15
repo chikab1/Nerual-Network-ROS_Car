@@ -1,5 +1,19 @@
 # Nerual-Network-ROS_Car
 
+> **当前分支 `feat/l2-rbf-exact-lyapunov` 仅供离线诊断，未通过验收，禁止部署。** 2026-12-15：控制器标识 `l2_rbf_exact_g`。用 `G = A H⁻¹ P` 反解轮侧反馈和层间交叉项，L3 和辅助系统共用 `Gᵀq₂`。540 组中 0 组合格，四工况均在起步时失败。保持树莓派 v2.1。见[数学审查](docs/l2_rbf_stability_audit.md)、[三版本对照及故障分析](docs/l2_exact_diagnostics.md)、[扫描明细](docs/l2_exact_grid.csv)。
+
+在仓库根目录复现（Python 3、NumPy、两个历史 Git 标签；不初始化 ROS 或串口）：
+
+```bash
+python -B ros_pi/diagnose_l2_exact.py
+python -B ros_pi/sweep_l2_exact.py --verify  # 默认诊断点失败，预期退出码 1
+python -B ros_pi/sweep_l2_exact.py --workers 12  # 重新生成扫描 CSV 和基线 JSON
+```
+
+## 以下仅适用于历史标签 v2.1-l2-online-rbf
+
+以下参数、测试结果和部署步骤对应历史版本。请勿从实验分支执行下方发布命令。
+
 四轮差速研究平台的 ROS Noetic 控制器。`feat/l2-online-rbf` 对应 `v2.1-l2-online-rbf`，`main` 保留 `v2.0-pure-whitebox`。部署依赖已有的 `blf_three_layer_1027` ROS 包及其生成的 `TrackingConfig`。不包含预训练权重、固件或原始 rosbag。
 
 ## 控制链路
