@@ -3,7 +3,7 @@
 """三级 BLF + 光滑饱和 + 辅助系统：单文件 ROS 控制程序。
 
 阅读顺序（Ctrl+F 搜索下列类名或函数名）：
-  A. 参数区：地面开环辨识的离散模型系数。
+  A. 参数区：悬空台架标称电气参数。
   B. GhostReference：生成幽灵车位姿及速度参考。
   C. CurrentZeroEstimator：停车时估计零偏，运动时冻结。
   D. Telemetry / FrameParser：解析 STM32 的 196 字节遥测帧。
@@ -24,11 +24,10 @@
 
 约定：侧向量均按 [右, 左] 排列，四电机按 [RF, RB, LF, LB] 排列；
 轮速为 m/s，角度为 rad，电流为 A，电压为 V，PWM 范围 [-255, 255]。
-第二级默认使用标称牛顿欧拉；--l2-mode newton_b5 或 empirical 切换旧模型。
+第二级使用标称牛顿欧拉，第三级使用四轮对称的电枢模型。
 硬件输出由启动流程控制；参数页的 Stop 模式会立即清零输出。
 """
 
-import argparse
 import binascii
 import json
 import math
@@ -144,54 +143,12 @@ def controller_mode_snapshot(config, stamp_ros_s):
                 stamp_ros_s=stamp_ros_s)
 
 
+# 2026-12-15 悬空台架选定标称值：R_nom = 9.0 Ω，Ke_nom = 19.5 V/(m/s)。
+# a = 0.30，b = (1-a)/R_nom，c = -b*Ke_nom；四轮均无符号项和偏置。
 CURRENT_COEFFICIENTS = [
-    [
-        0.3,
-        0.0784284173029266,
-        -1.5949605486096976,
-        0.0,
-        -0.0015365850837352644,
-    ],
-    [
-        0.3,
-        0.07014553079678232,
-        -1.433736262854871,
-        0.0,
-        0.0019995121339532406,
-    ],
-    [
-        0.3,
-        0.09019362154401678,
-        -1.8265543920690404,
-        0.0,
-        -0.0005109081391071912,
-    ],
-    [
-        0.3,
-        0.07732897763918722,
-        -1.5440194003866232,
-        0.0,
-        0.00755131570375167,
-    ],
+    [0.30, 0.07777777777777778, -1.5166666666666666, 0.0, 0.0]
+    for _ in range(4)
 ]
-
-WHEEL_COEFFICIENTS = [
-    [
-        0.990832931603673,
-        0.17706652164068598,
-        -0.008981332584282659,
-        0.14426836361963968,
-        -0.0009113077613361609,
-    ],
-    [
-        0.9942772923022248,
-        0.17481846112634092,
-        -0.009875523747456177,
-        0.13823132521934425,
-        -0.0004849035326061138,
-    ],
-]
-
 MEASURED_FILTER_ALPHA = 0.1
 
 
@@ -1063,24 +1020,23 @@ class ControlFault(RuntimeError):
     pass
 
 
-L2_MODES = ('newton_nominal', 'newton_b5', 'empirical')
+DYNAMICS_LABEL = "pure_whitebox"
 
 
-class NewtonB5:
-    # [纵向力, 偏航力矩]；物理力臂只用于动力学，运动学由控制器的 T、A 负责。
-    M, IZ, B_PHYS, A_PHYS, KF = 2.45, 0.0160, 0.095, 0.050, 12.168
+class NewtonNominal:
+    # 同侧双电机：KF = 2 × 0.70 × 19.5 N/A；物理半轮距仅用于力矩换算。
+    M, IZ, B_PHYS, A_PHYS, KF = 2.45, 0.0160, 0.095, 0.050, 27.30
     MG = M * 9.81
-    MU_R, MU_L, CV, CW = 0.05645, 0.05601, 0.85588, 0.41038
-    EPS_V, EPS_W = 0.02, 0.05
+    MU_R, MU_L, CV, CW = 0.05, 0.30, 0.0, 0.0
+    EPS_V, EPS_W = 0.05, 0.20
     inertia = np.array([M, IZ])
     coulomb = np.array([MU_R * MG, MU_L * MG * A_PHYS])
     viscous = np.array([CV, CW])
     eps = np.array([EPS_V, EPS_W])
     scale = 2.0 * KF * np.array([1.0, B_PHYS])
-    # 车体速度误差到共模/差模电流的增益；保留原 BLF 形状及辅助梯度量级。
     stiffness = np.array([0.65, 0.16])
-    drag_feedback = 0.95
-    aux_gain = np.array([3.5413304328137196, 3.4963692225268184])
+    drag_feedback = 0.0
+    aux_gain = np.array([3.5, 3.5])
 
     @classmethod
     def drag(cls, body):
@@ -1103,25 +1059,6 @@ class NewtonB5:
         np.divide(-np.expm1(-x), x, out=factor, where=np.abs(x) >= 1e-6)
         avg = rate * factor
         return avg, -decay * avg
-
-
-class NewtonNominal(NewtonB5):
-    # 复用运算，不继承 B5 标定后的物理量、派生数组或左右不对称增益。
-    M, IZ, B_PHYS, A_PHYS, KF = 2.45, 0.0160, 0.095, 0.050, 28.35
-    MG = M * 9.81
-    MU_R, MU_L, CV, CW = 0.05, 0.30, 0.0, 0.0
-    EPS_V, EPS_W = 0.05, 0.20
-    inertia = np.array([M, IZ])
-    coulomb = np.array([MU_R * MG, MU_L * MG * A_PHYS])
-    viscous = np.array([CV, CW])
-    eps = np.array([EPS_V, EPS_W])
-    scale = 2.0 * KF * np.array([1.0, B_PHYS])
-    stiffness = np.array([0.65, 0.16])
-    drag_feedback = 0.0
-    aux_gain = np.array([3.5, 3.5])
-
-
-NEWTON_MODELS = {'newton_nominal': NewtonNominal, 'newton_b5': NewtonB5}
 
 
 @dataclass
@@ -1165,7 +1102,6 @@ class ControllerConfig:
     kp_w: float = 180.0
     ki_w: float = 250.0
     enable_yaw_kf: bool = True
-    l2_dynamics_mode: str = 'newton_nominal'
 
 
 def require_barrier(value, label):
@@ -1334,11 +1270,9 @@ def _auxiliary_rate_jet(state, gradient, nominal, output, sigma, damping, kind):
 class ThreeStageController:
     """只负责数值计算；串口、ROS 和按钮动作由下方运行区负责。"""
 
-    def __init__(self, current_coefficients, wheel_coefficients, config=None):
+    def __init__(self, config=None):
         """检查模型尺寸与输入增益，建立车体/轮速映射并初始化辅助状态。"""
         self.config = config or ControllerConfig()
-        if self.config.l2_dynamics_mode not in L2_MODES:
-            raise ValueError('invalid l2_dynamics_mode')
         if int(self.config.controller_mode) not in range(len(CONTROLLER_MODES)):
             raise ValueError("invalid controller_mode")
         if (self.config.saturation_mode not in ("tanh", "flattop") or
@@ -1347,13 +1281,12 @@ class ThreeStageController:
             raise ValueError("invalid saturation mode or gamma")
         if self.config.delay_frames != 0 or self.config.predict_full_cascade:
             raise ValueError("state prediction is disabled; use delay_frames=0 and predict_full_cascade=False")
-        self.ci = np.asarray(current_coefficients, dtype=float)
-        self.cw = np.asarray(wheel_coefficients, dtype=float)
-        if self.ci.shape != (4, 5) or self.cw.shape != (2, 5):
-            raise ValueError("wrong current/friction model dimensions")
-        if not np.isfinite(self.ci).all() or not np.isfinite(self.cw).all():
+        self.ci = np.asarray(CURRENT_COEFFICIENTS, dtype=float)
+        if self.ci.shape != (4, 5):
+            raise ValueError("wrong current model dimensions")
+        if not np.isfinite(self.ci).all():
             raise ValueError("nonfinite model coefficients")
-        if np.min(self.ci[:, 1]) <= 0 or np.min(self.cw[:, 1]) <= 0:
+        if np.min(self.ci[:, 1]) <= 0:
             raise ValueError("nonpositive input gain")
         self.T = np.array(
             [[0.5, 0.5], [1 / self.config.track_m, -1 / self.config.track_m]]
@@ -1465,32 +1398,8 @@ class ThreeStageController:
         return pwm, debug
 
     def _wheel_rates(self, wheel, motor_current):
-        cfg = self.config
-        if cfg.l2_dynamics_mode in NEWTON_MODELS:
-            model = NEWTON_MODELS[cfg.l2_dynamics_mode]
-            rate, accel = model.rates(self.T @ wheel, np.asarray(motor_current), cfg.dt_s)
-            return self.A @ rate, self.A @ accel
-        wheel_dot = np.empty(2, dtype=float)
-        for side in range(2):
-            wheel_dot[side] = (
-                (self.cw[side, 0] - 1.0) * wheel[side]
-                + self.cw[side, 2] * np.tanh(wheel[side] / 0.020)
-                + self.cw[side, 3] * (wheel[1 - side] - wheel[side])
-                + self.cw[side, 4]
-            ) / cfg.dt_s + self.cw[side, 1] / cfg.dt_s * (
-                motor_current[2 * side] + motor_current[2 * side + 1]
-            ) / 2.0
-        wheel_accel = np.empty(2, dtype=float)
-        for side in range(2):
-            wheel_accel[side] = (
-                (self.cw[side, 0] - 1.0) * wheel_dot[side]
-                + self.cw[side, 2]
-                * (1.0 - np.tanh(wheel[side] / 0.020) ** 2)
-                * wheel_dot[side] / 0.020
-                + self.cw[side, 3] * (wheel_dot[1 - side] - wheel_dot[side])
-            ) / cfg.dt_s
-
-        return wheel_dot, wheel_accel
+        rate, accel = NewtonNominal.rates(self.T @ wheel, np.asarray(motor_current), self.config.dt_s)
+        return self.A @ rate, self.A @ accel
 
     def _outer_jets(self, pose, wheel, motor_current, reference, angular_derivatives=(0.0, 0.0),
                     linear_derivatives=(0.0, 0.0)):
@@ -1586,26 +1495,6 @@ class ThreeStageController:
         nu_dot = split(ff_dot + fb_dot) - (b_dot * h + b2 * h_dot) / model.aux_gain
         return nu, nu_dot
 
-    def _current_reference_rate(self, wheel, nu2, alpha2, z2, b2, q2, h, gw, wheel_rate):
-        """解析计算 alpha2 的导数，替代历史相邻帧差分。"""
-        cfg = self.config
-        wheel_dot = self._analytic_wheel_dot
-        wheel_accel = self._analytic_wheel_accel
-        fw_dot = (
-            (self.cw[:, 0] - 1.0) * wheel_dot
-            + self.cw[:, 2] * (1.0 - np.tanh(wheel / 0.020) ** 2) * wheel_dot / 0.020
-            + self.cw[:, 3] * (wheel_dot[::-1] - wheel_dot)
-        ) / cfg.dt_s
-        z2_dot = wheel_dot - wheel_rate
-        b2_dot = (np.zeros(2) if cfg.controller_mode == 3 else -2.0 * z2 * z2_dot)
-        q2_dot = z2_dot / b2 - z2 * b2_dot / (b2 * b2)
-        h_dot = self.T.T @ self._analytic_q1_rate
-        nu2_dot = (
-            wheel_accel - fw_dot - cfg.wheel_gain * z2_dot
-            - cfg.wheel_blf_gain * q2_dot - b2_dot * h - b2 * h_dot
-        ) / gw
-        return self._saturated_current_rate(nu2, nu2_dot, alpha2, gw, q2)
-
     def _saturated_current_rate(self, nu2, nu2_dot, alpha2, gw, q2):
         cfg = self.config
         eta2_dot = np.zeros(2) if cfg.controller_mode == 2 else np.array([
@@ -1618,80 +1507,17 @@ class ThreeStageController:
         return _sat_slope(nu2 + self.eta2, limit, self._saturation_mode(),
                           cfg.saturation_gamma) * (nu2_dot + eta2_dot)
 
-    def wheel_next(self, wheel, motor_current):
-        """用地面离散拟合模型预测左右侧轮速的一步变化。"""
-        # 经验模型：w[k+1] = cw @ [w, 同侧平均电流, tanh(w/0.02), 对侧-w, 1]。
-        # 这里只是一帧（50 ms）预测，不把拟合系数当作连续电机物理参数。
-        out = np.empty(2)
-        for side in range(2):
-            out[side] = self.cw[side] @ [
-                wheel[side],
-                motor_current[2 * side : 2 * side + 2].mean(),
-                np.tanh(wheel[side] / 0.020),
-                wheel[1 - side] - wheel[side],
-                1.0,
-            ]
-        return out
-
     def current_next(self, current, wheel, pwm, battery):
-        """用地面离散拟合模型预测四个电机电流的一步变化。"""
-        # 四电机分别预测：i[k+1] = a*i + b*u + c*w + g*sign(PWM) + e。
-        # 其中 u = Vbattery*PWM/255；电流模型包含采集链路的滤波动态。
-        out = np.empty(4)
-        for motor in range(4):
-            side = motor // 2
-            out[motor] = self.ci[motor] @ [
-                current[motor],
-                battery * pwm[side] / 255,
-                wheel[side],
-                np.sign(pwm[side]),
-                1.0,
-            ]
-        return out
+        """按标称电枢模型预测四轮电流，仅用于离线计算。"""
+        a, b, c = self.ci[0, :3]
+        voltage = battery * np.asarray(pwm) / 255.0
+        return a * np.asarray(current) + np.repeat(b * voltage + c * np.asarray(wheel), 2)
 
     def invert_current_step(self, current, wheel, target):
-        """反解经验电流模型，求达到目标电流所需的左右侧电压。"""
-        # 每侧两台电机的预测电流取均值，反解共同电压；按电压方向选择分支。
-        voltage = []
-        for side in range(2):
-            ids = slice(2 * side, 2 * side + 2)
-            a, b, c, g, e = self.ci[ids].T
-            options = []
-            for sign in (-1.0, 1.0):
-                baseline = np.mean(a * current[ids] + c * wheel[side] + g * sign + e)
-                value = (target[side] - baseline) / b.mean()
-                if sign * value >= 0:
-                    options.append(value)
-            if not options:
-                # sign(0)=0 is a separate model branch; choose no voltage in its gap.
-                voltage.append(0.0)
-            else:
-                voltage.append(min(options, key=abs))
-        return np.array(voltage)
-
-    def _empirical_reference(self, wheel, wheel_rate, z2, b2, q2, h):
-        cfg, dt = self.config, self.config.dt_s
-        gw = self.cw[:, 1] / dt
-        # 在当前实测轮速处求漂移项；不调用一步预测，也不改写 wheel。
-        fw = (
-            (self.cw[:, 0] - 1.0) * wheel
-            + self.cw[:, 2] * np.tanh(wheel / 0.020)
-            + self.cw[:, 3] * (wheel[::-1] - wheel)
-            + self.cw[:, 4]
-        ) / dt
-        # 将离散轮速模型写为 (w[k+1]-w[k])/dt = fw + gw*i。
-        # nu2 = (轮速参考导数-fw-k2*z2-kb2_gain*Q2-B2*h)/gw。
-        # h = T.T@q1 是第一层传下来的交叉项，不能只保留独立轮速反馈。
-        nu2 = (
-            wheel_rate - fw - cfg.wheel_gain * z2 - cfg.wheel_blf_gain * q2 - b2 * h
-        ) / gw
-        alpha2 = _sat_map(nu2 + self.eta2, cfg.current_reference_limit_a,
-                           self._saturation_mode(), cfg.saturation_gamma)
-        current_reference = alpha2
-        current_rate = self._current_reference_rate(
-            wheel, nu2, current_reference, z2, b2, q2, h, gw, wheel_rate
-        )
-        return gw, nu2, current_reference, current_rate
+        """同侧两电机共享电压，按单电机平均电流反解。"""
+        a, b, c = self.ci[0, :3]
+        measured = np.asarray(current).reshape(2, 2).mean(axis=1)
+        return (target - a * measured - c * wheel) / b
 
     def step(
         self,
@@ -1734,7 +1560,7 @@ class ThreeStageController:
         # [v_R,d, v_L,d]^T = [[1, b/2], [1, -b/2]] [v_d, omega_d]^T.
         # 正角速度对应右侧增速、左侧减速，单位统一为 m/s。
         wheel_reference = raw_wheel_reference
-        # 参考导数按当前实测状态和保留的离散模型解析计算；不使用预测状态，
+        # 参考导数按当前实测状态和标称牛顿欧拉模型解析计算；不使用预测状态，
         # 也不使用相邻帧差分，因此不会把串口/控制周期抖动误当作参考变化。
         alpha1_jet, _, q1_rate, self._analytic_wheel_dot, _physical_wheel_accel = self._outer_jets(
             pose, wheel, motor_current, reference, angular_derivatives, linear_derivatives
@@ -1742,8 +1568,6 @@ class ThreeStageController:
         if not np.allclose(alpha1_jet[:, 0], alpha1, rtol=2.0e-10, atol=2.0e-12):
             raise ControlFault("outer_analytic_chain_mismatch")
         self._analytic_q1_rate = q1_rate
-        # 这里需要的是“轮速参考”的二阶导数，而不是物理轮速的二阶导数。
-        self._analytic_wheel_accel = self.A @ alpha1_jet[:, 2]
         wheel_rate = self.A @ alpha1_jet[:, 1]
         z2 = wheel - wheel_reference
         self.attempt.update(stage="wheel", state_prediction_enabled=False,
@@ -1759,16 +1583,12 @@ class ThreeStageController:
               require_barrier(cfg.wheel_error_bound_mps**2 - z2**2, "wheel"))
         q2 = z2 / b2
         h = self.T.T @ q1
-        if cfg.l2_dynamics_mode in NEWTON_MODELS:
-            model = NEWTON_MODELS[cfg.l2_dynamics_mode]
-            gw = model.aux_gain
-            nu2, nu2_dot = self._newton_reference(model, wheel, alpha1_jet, z2, b2, q2, h)
-            current_reference = _sat_map(nu2 + self.eta2, cfg.current_reference_limit_a,
-                                         self._saturation_mode(), cfg.saturation_gamma)
-            current_rate = self._saturated_current_rate(nu2, nu2_dot, current_reference, gw, q2)
-        else:
-            gw, nu2, current_reference, current_rate = self._empirical_reference(
-                wheel, wheel_rate, z2, b2, q2, h)
+        model = NewtonNominal
+        gw = model.aux_gain
+        nu2, nu2_dot = self._newton_reference(model, wheel, alpha1_jet, z2, b2, q2, h)
+        current_reference = _sat_map(nu2 + self.eta2, cfg.current_reference_limit_a,
+                                     self._saturation_mode(), cfg.saturation_gamma)
+        current_rate = self._saturated_current_rate(nu2, nu2_dot, current_reference, gw, q2)
         alpha2 = current_reference
         z3 = i_side - current_reference
         self.attempt.update(stage="current", current_reference=current_reference.copy(),
@@ -1833,7 +1653,7 @@ class ThreeStageController:
             cfg.auxiliary_damping3, dt, cfg.auxiliary_kind
         )
         debug = {
-            'l2_dynamics_mode': cfg.l2_dynamics_mode,
+            'l2_dynamics_mode': DYNAMICS_LABEL,
             "saturation_mode": self._saturation_mode(),
             "saturation_gamma": cfg.saturation_gamma,
             "state_prediction_enabled": False,
@@ -2491,7 +2311,7 @@ MAX_READ_BYTES = 4096
 class RosControllerNode:
     """独占 STM32 串口；接收、计算、发送分别运行，服务供 RQT 调用。"""
 
-    def __init__(self, l2_mode=None):
+    def __init__(self):
         """建立线程锁、串口参数、控制引擎、ROS 接口和三个工作线程。"""
         self.lock = threading.RLock()
         self.port_lock = threading.Lock()
@@ -2544,11 +2364,8 @@ class RosControllerNode:
         else:
             initial_enable_yaw_kf = bool(raw_enable_yaw_kf)
         self.engine = ControlEngine(ThreeStageController(
-            CURRENT_COEFFICIENTS, WHEEL_COEFFICIENTS,
-             ControllerConfig(auxiliary_kind=initial_auxiliary_kind,
-                              l2_dynamics_mode=l2_mode or rospy.get_param(
-                                  '~l2_dynamics_mode', ControllerConfig.l2_dynamics_mode),
-                              controller_mode=initial_controller_mode,
+            ControllerConfig(auxiliary_kind=initial_auxiliary_kind,
+                             controller_mode=initial_controller_mode,
                              saturation_mode=initial_saturation_mode,
                              saturation_gamma=initial_saturation_gamma,
                              enable_yaw_kf=initial_enable_yaw_kf),
@@ -3092,7 +2909,7 @@ class RosControllerNode:
                 "encoder_age_ms": frame.encoder_age_ms,
                 "link_health": dict(link_health),
                 "command_pwm": command_pwm.tolist(),
-                "debug": dict(debug, l2_dynamics_mode=config.l2_dynamics_mode),
+                "debug": dict(debug, l2_dynamics_mode=DYNAMICS_LABEL),
                 "attempt": dict(attempt),
                 "settings": dict(settings),
                 "config": asdict(config),
@@ -3680,19 +3497,12 @@ else:
             raise RuntimeError("RQT dependencies are unavailable")
 
 
-def parse_l2_mode(argv):
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--l2-mode', choices=L2_MODES)
-    return parser.parse_args(argv).l2_mode
-
-
 def main():
     """Start the ROS controller node after confirming ROS dependencies exist."""
     if not ROS_AVAILABLE:
         raise RuntimeError("ROS imports failed: {}".format(ROS_IMPORT_ERROR))
-    l2_mode = parse_l2_mode(rospy.myargv()[1:])
     rospy.init_node("blf_three_layer_1027")
-    node = RosControllerNode(l2_mode)
+    node = RosControllerNode()
     rospy.on_shutdown(node.shutdown)
     rospy.spin()
 

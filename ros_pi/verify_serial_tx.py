@@ -35,8 +35,7 @@ class Rig:
         n.telemetry_backlog_warnings = n.encoder_duplicate_warnings = 0
         n.last_aa57_write_s = None
         n.link_health, n.pending_frames = {}, deque()
-        self.e = n.engine = m.ControlEngine(m.ThreeStageController(
-            m.CURRENT_COEFFICIENTS, m.WHEEL_COEFFICIENTS, m.ControllerConfig()))
+        self.e = n.engine = m.ControlEngine(m.ThreeStageController())
         self.e.tx_event = n.new_command
         self.e.origin = np.zeros(3)
         self.e.latest = frame(0, self.now)

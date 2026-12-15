@@ -1,0 +1,100 @@
+{
+  "date": "2026-12-15",
+  "method": "Suspended, bidirectional, non-stall, 20 Hz",
+  "test_order": [
+    "lf",
+    "lb",
+    "rf",
+    "rb"
+  ],
+  "status": "complete",
+  "raw_frames": 1165,
+  "zero_frames": 40,
+  "battery_mean_V": 12.13225016593933,
+  "wheels": {
+    "lf": {
+      "n": 260,
+      "peak_A": 0.27006812977790834,
+      "max_speed_mps": 0.30906274914741516,
+      "stopped": true,
+      "steady_pwm_140": {
+        "frames": 16,
+        "I_mA": 51.36710906028747,
+        "speed_mps": 0.30785041861236095
+      },
+      "steady_pwm_-140": {
+        "frames": 16,
+        "I_mA": -45.948150396347046,
+        "speed_mps": -0.30089972354471684
+      }
+    },
+    "lb": {
+      "n": 260,
+      "peak_A": 0.1636118633747101,
+      "max_speed_mps": 0.29742440581321716,
+      "stopped": true,
+      "steady_pwm_140": {
+        "frames": 16,
+        "I_mA": 48.05501055717469,
+        "speed_mps": 0.2948381006717682
+      },
+      "steady_pwm_-140": {
+        "frames": 16,
+        "I_mA": -46.16522502899169,
+        "speed_mps": -0.2942723464220762
+      }
+    },
+    "rf": {
+      "n": 260,
+      "peak_A": 0.2072593443393707,
+      "max_speed_mps": 0.31164902448654175,
+      "stopped": true,
+      "steady_pwm_140": {
+        "frames": 16,
+        "I_mA": 47.657107830047615,
+        "speed_mps": 0.3084969948977232
+      },
+      "steady_pwm_-140": {
+        "frames": 16,
+        "I_mA": -43.548719644546516,
+        "speed_mps": -0.31084082275629044
+      }
+    },
+    "rb": {
+      "n": 260,
+      "peak_A": 0.29598064661026,
+      "max_speed_mps": 0.30130383372306824,
+      "stopped": true,
+      "steady_pwm_140": {
+        "frames": 16,
+        "I_mA": 46.13099217414856,
+        "speed_mps": 0.2807750962674618
+      },
+      "steady_pwm_-140": {
+        "frames": 16,
+        "I_mA": -43.259114027023315,
+        "speed_mps": -0.2987175527960062
+      }
+    }
+  },
+  "nominal": {
+    "source": "Selected bench nominal values; not the unconstrained transient regression",
+    "R_ohm": 9.0,
+    "Ke_V_per_mps": 19.5,
+    "efficiency": 0.7,
+    "KF_N_per_A": 27.3,
+    "a": 0.3
+  },
+  "diagnostic_only": {
+    "pairs": 1036,
+    "fixed_a_0_30": {
+      "Ke_V_per_mps": 11.7790918,
+      "R_ohm": 57.3443864
+    },
+    "free_a": {
+      "R_ohm": 60.9194052,
+      "Ke_V_per_mps": 11.0642517,
+      "a": 0.05487734
+    }
+  }
+}
