@@ -1,0 +1,4 @@
+<launch>
+  <arg name="hardware_output" default="true"/>
+  <node pkg="blf_three_layer_1027" type="blf_dual_nn.py" name="blf_three_layer_1027" output="screen" required="true" args="$(arg hardware_output)"/>
+</launch>

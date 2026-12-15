@@ -1,5 +1,65 @@
 # Nerual-Network-ROS_Car
 
+## 室外八字形 A/B 并存版（feat/ros-ab-launch）
+
+实车使用 `ros_ab/`（ROS 包名 `blf_three_layer_1027`）。`ros_pi/` 是历史验证代码，不再用覆盖脚本切换。树莓派源包在 `~/ros_ws/src/blf_three_layer_1027_single/`，旧版 `control_app.py`、`blf_three_layer_1027.launch`、`tracking_panel.launch` 保留。新版本共享节点名和服务，同一时间只运行一个版本。
+
+每个终端先执行 `source /opt/ros/noetic/setup.bash` 和 `source ~/ros_ws/devel/setup.bash`，确保 ROS_MASTER_URI 一致。先核对 `timedatectl status`、磁盘和主从机时钟。建议在树莓派本机运行控制和录包，面板在有显示环境且装有本分支 ROS 包的机器启动。旧版地面站插件不会自动获得新界面。
+
+```bash
+# 终端 1，二选一，默认启用硬件输出；勿同时运行旧入口
+roslaunch blf_three_layer_1027 blf_whitebox.launch
+# 或
+roslaunch blf_three_layer_1027 blf_dual_nn.launch
+```
+
+```bash
+# 终端 2
+roslaunch blf_three_layer_1027 tracking_panel.launch
+```
+
+```bash
+# 终端 3，控制器上线后、设原点前启动
+rosrun blf_three_layer_1027 record_field.py
+```
+
+1. 面板顶部应显示绿色 A v2.0.2 或蓝色 B v2.3。Legacy / untagged 表示旧节点。首次更新如仍是旧面板，关闭 RQT 后用 `rqt --force-discover -s blf_three_layer_1027/BLFTracking`。确认输出状态、连接、定位、校零、无故障。
+2. 两组统一 Mode 0 Proposed、Figure-8、0.20 m/s、a=3.5 m、b=1.5 m，Apply Parameters 后检查回读。等待录包器显示 Recording，再 Set Ghost Origin，按相同起步条件摆放，Start Tracking。`PREHEAT` 为 0.5 秒十帧，`STARTUP_HOLD` 是原缓启动等待，`TRACKING` 为实际跟踪。原 Reset Fault 会请求重新标定并可能驱动车辆，不是普通重连按钮。
+3. 跑完目标圈数后按 STOP，确认车辆停稳，再 Ctrl+C 结束录包并等 `.bag` 关闭，最后退出当前控制 launch。换版后重新录新包、重新设置原点。新入口有进程锁和 ROS 同名检查；旧入口本身无锁，勿反向并开。断网时不能依靠远端 STOP。面板超时会清除身份，恢复状态后重新读参数。
+
+### 录包与追踪
+
+`record_field.py` 检查锁存的 `controller_mode` 与最新 `status` 的进程 ID 一致后调用 rosbag，前缀 `~/rosbags/blf_A_随机码` 或 `blf_B_随机码`，256 MiB 缓冲、1 MiB chunk、最小余量 1 GiB。显式订阅 24 个话题，包括全部控制发布、动态参数、ghost 和 rosout。用 `rosbag info <文件.bag>` 检查完整性，未触发的 fault_event 可能没有消息。手工替代命令（节点稳定后先开始录包再发车）：
+
+```bash
+mkdir -p ~/rosbags
+rosbag record --buffsize=256 --chunksize=1024 --min-space=1G --tcpnodelay -o ~/rosbags/blf_manual -e '^/blf_three_layer_1027/.*$' '^/ghost/.*$' '^/rosout(_agg)?$'
+```
+
+论文用 `/blf_three_layer_1027/control_trace`，按 `instance_id, run_generation, sequence` 分段，检查 MCU tick 和缺帧，不按文件名猜测。`variant,version,phase,preheat_count,ghost_elapsed_s,fifo_length,sample_valid` 为帧级字段；截取单圈以幽灵时钟及参考轨迹闭合为准，保留预热后的缓启动。只在 `sample_valid` 为真时分析该帧控制量，故障后 debug 可能为之前一帧。B 的 `debug.rbf_load,rbf_load_dot,rbf_weights_before,rbf_weights_after,rbf_step_clipped,l3_model,v_nl` 分别记录载荷和导数、更新前后权重、截断、实际反解路径、RF/RB/LF/LB 四轮压降 V。Mode 4 旁路；白盒无网络字段。回报 PWM 和拟发 PWM 需结合 `serial_write_trace`、`pwm_ack` 复盘。`status/debug` 为低频显示，不代替逐帧 trace。
+
+### 构建与复核
+
+新工作空间只放一份 `ros_ab` 包，运行 `catkin_make --pkg blf_three_layer_1027 -j2`，重新 source。部署在 devel 的脚本由 catkin 生成，模型相对 `dual_nn.py` 加载。`setup.py` 注册同一个 Python 包，CMake 安装模型目录，`plugin.xml` 注册 `field_panel.TrackingPanel`。本次未改动原控制器、cfg、原 launch 或模型。Git 仓库根目录执行：
+
+```bash
+python3 -B ros_ab/test/parity.py A
+python3 -B ros_ab/test/parity.py B
+python3 -B ros_ab/test/parity.py A --core
+python3 -B ros_ab/test/parity.py B --core
+QT_QPA_PLATFORM=offscreen python3 -B ros_ab/test/field_checks.py
+```
+
+2026-12-15：本地与 Pi 各版本分别对各自固定标签，四工况 8000 帧原调试字段、辅助状态和 PWM 逐帧一致；A 57/57，B 65/65。Pi 离屏观测 4/4，四个 launch 通过 `--files`、`--nodes`，无真实硬件运行。SHA-256：
+
+```text
+whitebox.py 82c4a3ade548c9d21a2d78a089ceb5fb1b61ad93bcbd48fad33ab6665746a514
+dual_nn.py  9db77128871f68b18ffeb9f6918c01add2b6fc68ad2e094dd67a4d5c6cd5a3fd
+control_app.py (legacy) 0551565461a3a34e5d074768b952e0dae1311066b581d6bdfc76cc683fadaee7
+KVL_seed42.npz 664b202f2b5e2fa29b99d8a0e93b5217f0d7bf756ec71b148a33dc00324e9fb0
+norm_clean12.json 195a2e4d760d088e5a4dbcd3796199e062977c2d3454e9c246390ce445ba6262
+```
+
 ## v2.3 双层神经控制，2026-12-15
 
 与 main 的 `v2.0.2-whitebox-hold05s` 独立。两版均冻结幽灵车时钟至 START 后 10 个有效帧且 MCU 时间达到 500 ms，之后保留原缓启动。A 用 v2.0.1 的纯白盒，B 用 v2.2 的 L2 在线 RBF 和 seed 42 的 KVL 电气反解。两版控制器 SHA-256：
@@ -35,7 +95,7 @@ B ba2db25b22fae7f14d6fd28d1ba237b764563cc0de72b8cd2d23cac97c385110
 
 实测记录做开环回放，正向采用下一帧回报电压，回代以实测下一侧电流为目标，非实车闭环排名。匹配列与 B 共用 L2 RBF 和电气 B/Ke，标称工况网络未胜出；A 对 B 的改善包含 L2 与电气骨架差异。
 
-### 切换
+### 历史覆盖方案（并存版不使用）
 
 树莓派本次测试目录 `~/l3_ab_20261215.FTTWAZ`、`~/l3_b_20261215.S2msfA`。停止控制进程后运行 `python3 -B ~/l3_b_20261215.S2msfA/switch_staged.py A --apply` 或将 A 改为 B。省略 `--apply` 只校验。安装先备份正式控制器为只读文件，模型随 B 安装，最后原子替换主文件，不启动节点；重新启动进程才生效。正式目录本次仍是 v2.2。录包前核对 NTP 和 `/dev/ttySerial`，本次设备路径缺失且时钟未同步。
 

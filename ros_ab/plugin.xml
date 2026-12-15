@@ -1,0 +1,10 @@
+<library path="src">
+  <class name="BLFTracking" type="blf_three_layer_1027.field_panel.TrackingPanel" base_class_type="rqt_gui_py::Plugin">
+    <description>Independent three-stage tracking controls and ghost origin.</description>
+    <qtgui>
+      <group><label>Robot Tools</label></group>
+      <label>BLF Tracking</label>
+      <statustip>Line/circle setup, ghost pose, START/STOP, and telemetry health.</statustip>
+    </qtgui>
+  </class>
+</library>

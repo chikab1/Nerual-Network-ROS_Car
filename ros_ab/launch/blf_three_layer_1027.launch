@@ -1,0 +1,19 @@
+<launch>
+  <arg name="hardware_output" default="true"/>
+  <arg name="yaw_filter_tau_s" default="0.05"/>
+  <arg name="yaw_gyro_bias_rad_s" default="0.0"/>
+  <arg name="auxiliary_kind" default="2"/>
+  <arg name="saturation_mode" default="flattop"/>
+  <arg name="saturation_gamma" default="8.0"/>
+  <arg name="port" default="/dev/ttySerial"/>
+  <node pkg="blf_three_layer_1027" type="control_app.py" name="blf_three_layer_1027" output="screen" required="true">
+    <param name="hardware_output" value="$(arg hardware_output)"/>
+    <param name="port" value="$(arg port)"/>
+    <param name="baud" value="460800"/>
+    <param name="yaw_filter_tau_s" value="$(arg yaw_filter_tau_s)"/>
+    <param name="yaw_gyro_bias_rad_s" value="$(arg yaw_gyro_bias_rad_s)"/>
+    <param name="auxiliary_kind" value="$(arg auxiliary_kind)"/>
+    <param name="saturation_mode" value="$(arg saturation_mode)"/>
+    <param name="saturation_gamma" value="$(arg saturation_gamma)"/>
+  </node>
+</launch>
