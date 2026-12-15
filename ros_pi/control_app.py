@@ -1020,7 +1020,7 @@ class ControlFault(RuntimeError):
     pass
 
 
-DYNAMICS_LABEL = "pure_whitebox"
+DYNAMICS_LABEL = "exact_whitebox"
 
 
 class NewtonNominal:
@@ -1034,9 +1034,7 @@ class NewtonNominal:
     viscous = np.array([CV, CW])
     eps = np.array([EPS_V, EPS_W])
     scale = 2.0 * KF * np.array([1.0, B_PHYS])
-    stiffness = np.array([0.65, 0.16])
-    drag_feedback = 0.0
-    aux_gain = np.array([3.5, 3.5])
+    P = KF * np.array([[1., 1.], [B_PHYS, -B_PHYS]])
 
     @classmethod
     def drag(cls, body):
@@ -1076,8 +1074,8 @@ class ControllerConfig:
     current_reference_limit_a: float = 0.30  # 每侧均值电流参考的光滑饱和上界。
     pwm_limit: float = 255.0
     delay_frames: int = 0  # 兼容旧配置字段；当前实测反馈版只允许零预测步数。
-    wheel_gain: float = 1.5
-    wheel_blf_gain: float = 0.002
+    wheel_gain: float = 14.0
+    wheel_blf_gain: float = 0.05
     current_gain: float = 15.0
     current_blf_gain: float = 0.002
     predict_full_cascade: bool = False  # 兼容旧配置字段；本版本禁止状态预测。
@@ -1093,6 +1091,7 @@ class ControllerConfig:
     auxiliary_sigma_v: float = 0.05
     auxiliary_sigma_w: float = 0.07
     auxiliary_damping2: float = 16.0
+    auxiliary_weight2: float = 10.0
     auxiliary_sigma2: float = 0.10
     auxiliary_damping3: float = 24.0
     auxiliary_sigma3: float = 1.0
@@ -1292,6 +1291,10 @@ class ThreeStageController:
             [[0.5, 0.5], [1 / self.config.track_m, -1 / self.config.track_m]]
         )
         self.A = np.array([[1, self.config.track_m / 2], [1, -self.config.track_m / 2]])
+        self.G = self.A @ np.diag(1. / NewtonNominal.inertia) @ NewtonNominal.P
+        self.G_inv = np.linalg.inv(self.G)
+        if not np.isfinite(self.config.auxiliary_weight2) or self.config.auxiliary_weight2 <= 0:
+            raise ValueError('auxiliary_weight2 must be finite and positive')
         self.attempt = {}
         self.reset(np.zeros(2), np.zeros(2))
 
@@ -1470,36 +1473,30 @@ class ThreeStageController:
     def _newton_reference(self, model, wheel, jet, z2, b2, q2, h):
         cfg = self.config
         body, rate = self.T @ wheel, self.T @ self._analytic_wheel_dot
-        ref, ref_rate, ref_accel = jet.T
+        _, ref_rate, ref_accel = jet.T
         z_dot = self._analytic_wheel_dot - self.A @ ref_rate
         b_dot = np.zeros(2) if cfg.controller_mode == 3 else -2.0 * z2 * z_dot
         q_dot = (z_dot - q2 * b_dot) / b2
         h_dot = self.T.T @ self._analytic_q1_rate
-        # 保留轮侧对数障碍项。共模和差模分别定标，避免用很小的 Iz 缩放反馈。
-        gain = model.stiffness / (cfg.wheel_gain + cfg.wheel_blf_gain / cfg.wheel_error_bound_mps**2)
-        err = -self.T @ (cfg.wheel_gain * z2 + cfg.wheel_blf_gain * q2)
-        err_dot = -self.T @ (cfg.wheel_gain * z_dot + cfg.wheel_blf_gain * q_dot)
+        feedback = cfg.wheel_gain * z2 + cfg.wheel_blf_gain * q2
+        feedback_dot = cfg.wheel_gain * z_dot + cfg.wheel_blf_gain * q_dot
         drag = model.drag(body)
         drag_dot = model.slope(body) * rate
         ff = model.inertia * ref_rate + drag
         ff_dot = model.inertia * ref_accel + drag_dot
-        # 阻力差反馈在零误差时消失，抵消低速摩擦斜率造成的反向纠偏。
-        fb = model.scale * gain * err + model.drag_feedback * (model.drag(ref) - drag)
-        fb_dot = (model.scale * gain * err_dot + model.drag_feedback *
-                  (model.slope(ref) * ref_rate - drag_dot))
         def split(load):
             common, diff = load / model.scale
             return np.array([common + diff, common - diff])
-        # 第一层交叉项仍按原轮侧尺度注入，导数同步使用乘积法则。
-        nu = split(ff + fb) - b2 * h / model.aux_gain
-        nu_dot = split(ff_dot + fb_dot) - (b_dot * h + b2 * h_dot) / model.aux_gain
+        # 轮侧分母必须在 G 的逆映射之前作用，非等误差时二者不可交换。
+        nu = split(ff) - self.G_inv @ (feedback + b2 * h)
+        nu_dot = split(ff_dot) - self.G_inv @ (feedback_dot + b_dot * h + b2 * h_dot)
         return nu, nu_dot
 
-    def _saturated_current_rate(self, nu2, nu2_dot, alpha2, gw, q2):
+    def _saturated_current_rate(self, nu2, nu2_dot, alpha2, gradient2):
         cfg = self.config
         eta2_dot = np.zeros(2) if cfg.controller_mode == 2 else np.array([
             _auxiliary_rate_value(
-                self.eta2[j], gw[j] * q2[j], nu2[j], alpha2[j],
+                self.eta2[j], gradient2[j] / cfg.auxiliary_weight2, nu2[j], alpha2[j],
                 cfg.auxiliary_sigma2, cfg.auxiliary_damping2, cfg.auxiliary_kind,
             ) for j in range(2)
         ])
@@ -1584,11 +1581,13 @@ class ThreeStageController:
         q2 = z2 / b2
         h = self.T.T @ q1
         model = NewtonNominal
-        gw = model.aux_gain
-        nu2, nu2_dot = self._newton_reference(model, wheel, alpha1_jet, z2, b2, q2, h)
+        # Only the eta2 vector field is weighted. L3 cancels the full physical gradient.
+        gradient2 = self.G.T @ q2
+        nu2, nu2_dot = self._newton_reference(
+            model, wheel, alpha1_jet, z2, b2, q2, h)
         current_reference = _sat_map(nu2 + self.eta2, cfg.current_reference_limit_a,
                                      self._saturation_mode(), cfg.saturation_gamma)
-        current_rate = self._saturated_current_rate(nu2, nu2_dot, current_reference, gw, q2)
+        current_rate = self._saturated_current_rate(nu2, nu2_dot, current_reference, gradient2)
         alpha2 = current_reference
         z3 = i_side - current_reference
         self.attempt.update(stage="current", current_reference=current_reference.copy(),
@@ -1598,11 +1597,10 @@ class ThreeStageController:
         # 在当前时刻计算电流反馈和反步交叉项，再反解电压并转成 PWM。
         b3 = (np.full(2, cfg.current_error_bound_a**2) if cfg.controller_mode == 3 else
               require_barrier(cfg.current_error_bound_a**2 - z3**2, "current"))
-        gradient2 = gw * q2
 
         desired_current_rate = (
             # 当前电流的目标导数 = 参考导数-k3*z3
-            # -kb3_gain*z3/B3-B3*gw*Q2，最后一项抵消第二级交叉项。
+            # -kb3_gain*z3/B3-B3*(G.T@q2)，最后一项抵消第二级交叉项。
             current_rate
             - cfg.current_gain * z3
             - cfg.current_blf_gain * z3 / b3
@@ -1639,7 +1637,7 @@ class ThreeStageController:
         )
         new_eta2 = update_aux(
             self.eta2,
-            gradient2,
+            gradient2 / cfg.auxiliary_weight2,
             nu2,
             current_reference,
             np.array([cfg.auxiliary_sigma2, cfg.auxiliary_sigma2]),
@@ -1654,6 +1652,7 @@ class ThreeStageController:
         )
         debug = {
             'l2_dynamics_mode': DYNAMICS_LABEL,
+            'auxiliary_weight2': cfg.auxiliary_weight2,
             "saturation_mode": self._saturation_mode(),
             "saturation_gamma": cfg.saturation_gamma,
             "state_prediction_enabled": False,
@@ -2909,7 +2908,8 @@ class RosControllerNode:
                 "encoder_age_ms": frame.encoder_age_ms,
                 "link_health": dict(link_health),
                 "command_pwm": command_pwm.tolist(),
-                "debug": dict(debug, l2_dynamics_mode=DYNAMICS_LABEL),
+                "debug": dict(debug, l2_dynamics_mode=("kanayama_pi" if config.controller_mode == 4
+                                                       else DYNAMICS_LABEL)),
                 "attempt": dict(attempt),
                 "settings": dict(settings),
                 "config": asdict(config),

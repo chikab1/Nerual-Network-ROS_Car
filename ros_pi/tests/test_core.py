@@ -547,9 +547,9 @@ class ControllerModeTests(unittest.TestCase):
     def test_proposed_040mps_limit_golden_frames(self):
         controller = self.make_controller(0)
         expected = (
-            ([6, 6], [0.2953777527809576] * 2),
-            ([13, 13], [0.5871999686734293] * 2),
-            ([19, 19], [0.8783094542437788] * 2),
+            ([7, 7], [0.32721050824153647] * 2),
+            ([14, 14], [0.6515621665001227] * 2),
+            ([21, 21], [0.9736394477880883] * 2),
         )
         for speed, (golden_pwm, golden_nu3) in zip((0.02, 0.04, 0.06), expected):
             pwm, debug = controller.step(np.zeros(3), np.zeros(2), np.zeros(4),
@@ -1308,6 +1308,72 @@ class HeadingBiasKalmanFilterTests(unittest.TestCase):
             self.assertIn(key, last)
         self.assertGreater(last["yaw_kf_updates"], 0)
         self.assertLess(last["yaw_kf_bias_deg"], 0.0)
+
+
+class ExactWhiteboxTests(unittest.TestCase):
+    def test_invalid_auxiliary_weight_rejected(self):
+        for value in (0., -1., np.nan, np.inf):
+            with self.assertRaisesRegex(ValueError, 'auxiliary_weight2'):
+                ThreeStageController(ControllerConfig(auxiliary_weight2=value))
+
+    def test_weight_scales_eta2_but_not_physical_l3_gradient(self):
+        for weight in (6., 10., 15.):
+            cfg = ControllerConfig(auxiliary_weight2=weight)
+            c = ThreeStageController(cfg)
+            c.eta2[:] = [.012, -.004]
+            _, d = c.step(np.zeros(3), np.array([.08, .07]), np.full(4, .04),
+                          np.array([0., 0., 0., .12, -.08]), [], 12.)
+            z, i = np.array(d['wheel_error']), np.array(d['current_error'])
+            p = c.G.T @ (z / (.60**2-z*z))
+            expected = auxiliary_update(np.array(d['eta2_before']), p/weight, d['nu2'],
+                d['current_reference'], np.full(2, cfg.auxiliary_sigma2), cfg.auxiliary_damping2, .05)
+            np.testing.assert_allclose(c.eta2, expected, atol=1e-13, rtol=0.)
+            b = .35**2 - i*i
+            actual = np.array(d['current_target_rate_a_s']) - d['current_reference_rate_a_s']
+            np.testing.assert_allclose(actual + cfg.current_gain*i + cfg.current_blf_gain*i/b,
+                                       -b*p, atol=1e-13, rtol=0.)
+
+    def test_whitebox_force_balance(self):
+        c = ThreeStageController()
+        model = control_app.NewtonNominal
+        pose = np.array([.03, -.02, .10])
+        ref = np.array([0., 0., 0., .16, .07])
+        wheel = np.array([.11, .14])
+        _, _, q1, _, _ = c.outer(pose, ref)
+        _, d = c.step(pose, wheel, np.full(4, .05), ref, [], 12.)
+        z = np.array(d['wheel_error'])
+        b = .36 - z*z
+        accel = np.array(d['wheel_reference_rate_mps2']) - 14*z - .05*z/b - b*(c.T.T@q1)
+        force = model.inertia*(c.T@accel) + model.drag(c.T@wheel)
+        np.testing.assert_allclose(model.P@d['nu2'], force, atol=1e-13, rtol=0.)
+
+    def test_fault_and_reset(self):
+        c = ThreeStageController()
+        args = (np.zeros(3), np.zeros(2), np.zeros(4), np.array([0.,0.,0.,.05,0.]), [], 12.)
+        c.step(*args)
+        before = np.stack([c.eta1, c.eta2, c.eta3])
+        self.assertTrue(before.any())
+        args[2][:] = .55
+        with self.assertRaisesRegex(ControlFault, 'current_BLF_boundary'):
+            c.step(*args)
+        np.testing.assert_array_equal(before, [c.eta1, c.eta2, c.eta3])
+        c.reset(np.zeros(2), np.zeros(2))
+        np.testing.assert_array_equal([c.eta1, c.eta2, c.eta3], np.zeros((3, 2)))
+
+    def test_five_modes_rest_and_mirror(self):
+        for mode in range(5):
+            pair = [ThreeStageController(ControllerConfig(controller_mode=mode)) for _ in range(2)]
+            for k in range(10):
+                results = []
+                for sign, c in zip((1,-1), pair):
+                    ref = np.array([0.,0.,0.,.12 if k else 0.,sign*.16 if k>3 else 0.])
+                    u, d = c.step(np.zeros(3), np.zeros(2), np.zeros(4),ref,[],12.)
+                    results.append(u)
+                    if k == 0:
+                        np.testing.assert_array_equal(u, [0.,0.])
+                    if k <= 3:
+                        self.assertEqual(u[0], u[1])
+                np.testing.assert_array_equal(results[0], results[1][::-1])
 
 
 if __name__ == "__main__":

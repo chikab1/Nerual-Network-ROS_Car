@@ -1,12 +1,12 @@
 # Nerual-Network-ROS_Car
 
-四轮差速研究平台的 ROS Noetic 控制器。此仓库跟踪树莓派控制主文件、离线回归及台架摘要；部署依赖已有的 `blf_three_layer_1027` ROS 包及其生成的 `TrackingConfig`。不包含固件、神经网络、原始 rosbag 或台架逐帧数据。
+`main` 的 `v2.0.1-exact-whitebox` 是论文的离线纯白盒消融基线。完整方案和树莓派部署版本为 `v2.2-l2-rbf-exact-lyapunov`。本次仅更新本地及 GitHub，未部署白盒。D 工况超调未达标，详见下表。
 
 ## 控制链路
 
 `ros_pi/control_app.py` 在 20 Hz 反馈周期内解析遥测、校零并生成轨迹参考。第一级由位姿误差生成车体虚拟速度；第二级按牛顿欧拉方程计算左右侧目标电流；第三级反解电枢电压并量化为 PWM。四电机顺序 RF、RB、LF、LB，侧电流取同侧两电机的平均值。速度使用轮缘线速度，单位 m/s。
 
-五种实验控制器仍由 `controller_mode` 选择，Kanayama + PI 自身不经过二、三层。三级控制器固定使用白盒模型，取消动力学命令行和 ROS 参数切换。`control_trace.debug.l2_dynamics_mode` 固定为 `pure_whitebox`。串口保留最新值单槽、AA57 写完后 10 ms 最小间隔、50 ms 保活、AA58/AA59 抢占、逐轮过流和超时保护。
+五种实验控制器仍由 `controller_mode` 选择，Kanayama + PI 自身不经过二、三层。三级控制器固定使用 `exact_whitebox`，无网络状态或学习开关。串口保留最新值单槽、AA57 写完后 10 ms 最小间隔、50 ms 保活、AA58/AA59 抢占、逐轮过流和超时保护。
 
 ## 标称参数
 
@@ -15,60 +15,49 @@
 | 运动学 | 等效轮距 | 0.2669 m；不用于力矩换算 |
 | L2 | M、Iz、物理半轮距、半轴距 | 2.45 kg、0.0160 kg·m²、0.095 m、0.050 m，沿用车体标称量 |
 | L2 | μr、μl、Cv、Cw | 0.05、0.30、0、0，标称阻力模型 |
-| L2 | εv、εω、阻力反馈、辅助增益 | 0.05 m/s、0.20 rad/s、0、[3.5, 3.5] |
+| L2 | εv、εω、轮侧增益 k₂、β₂ | 0.05 m/s、0.20 rad/s、14、0.05 |
+| L2/L3 | 辅助权重 λ₂、电流增益 k₃ | 10、15；轮速/电流 BLF 边界 0.60 m/s、0.35 A |
 | L2 | KF | 2 × 标称效率 0.70 × 19.5 = 27.30 N/A |
 | L3 | R、Ke、a | 9.0 Ω、19.5 V/(m/s)、0.30，四轮统一标称值 |
 | L3 | b、c、g、e | (1−a)/R = 0.07777777777777778、−bKe = −1.5166666666666666、0、0 |
 
 电气模型为 `i[k+1] = a i[k] + b u[k] + c s[k]`。本版按 2026-12-15 悬空台架实验选定标称值，未用地面数据拟合这两层。实验没有堵转测阻；含滑行的动态合并回归在固定 a=0.30 时得到 57.34 Ω 和 11.78 V/(m/s)，对时序敏感，未用于部署。9 Ω 和 19.5 是工程取值，不能据此声称完成了独立电阻测量。见 [台架摘要](docs/bench_calib_summary.json)。
 
-## 离线验证
+## 严格单变量对照
 
-仓库根目录，Python 3 + NumPy，保持断言启用。两项脚本均不初始化节点或打开串口。
+v2.0.1 和 v2.2 共用 `G = A H⁻¹ P`，L2 反馈与交叉项为 `-G⁻¹(k₂z₂ + β₂q₂ + B₂h)`。辅助导数与 RK4 用 `Gᵀq₂/λ₂`，L3 使用未缩放的 `-B₃Gᵀq₂`。v2.0.1 只去掉负载估计、解析导数及关联状态和诊断。`git diff v2.2-l2-rbf-exact-lyapunov -- ros_pi/control_app.py` 可复核。另在内存中把 v2.2 负载和导数同时置零，除版本名外，全部白盒调试字段和 PWM 在 8000 帧逐帧完全相等。旧 v2.0 使用 3.5 I，只作演进参考。
+
+从完整 Git 历史运行，Python 3 + NumPy，开启断言。脚本不初始化节点或打开设备。对照脚本直接读取固定 Git 提交中的控制器和 v2.2 基准程序。
 
 ```bash
 python -B ros_pi/verify_whitebox.py
 python -B ros_pi/verify_serial_tx.py
+python -B ros_pi/compare_exact_ablation.py
+python -B -c 'import sys,types,runpy; p=types.ModuleType("blf_three_layer_1027"); p.__path__=["ros_pi"]; sys.modules[p.__name__]=p; sys.path.insert(0,"ros_pi/tests"); runpy.run_path("ros_pi/tests/test_core.py",run_name="__main__")'
 ```
 
-单步覆盖静止、直行、左右转、双侧偏慢和偏快，电压 11.5/12.0/12.6 V。闭环使用冻结的原四轮拟合电流模型和原 B5 机械模型，机械积分步长 1 ms，默认八字形 3.5 × 1.5 m 半轴、0.20 m/s、12 V。100 s 内位置 RMSE 0.04120 m、峰值 0.05420 m，峰值 PWM 130、单轮电流 0.14237 A、参考电流变化率 1.02508 A/s。结果为离线仿真，未验证真实负载。`ros_pi/tests/` 为已有 ROS 包的测试目录增量，旧地面对象仅在测试中使用。
+模式 0，12 V，20 Hz，八字形半轴 3.5/1.5 m，0.20 m/s，每工况 100 s。冻结四轮电气模型与 B5 机械模型，机械积分步长 1 ms。A 标称；B 阻力 ×1.5、载荷 +0.5 kg；C 阻力 ×0.6；B/C 死区 RF/RB/LF/LB 为 0.25/0.80/0.25/0.55 V。D 在 A 上于 [35,65) s 附加 0.8 N 阻力、+0.06 N·m 力矩。稳态为末 20 s 平均位置误差，恢复为撤扰后与同版本 A 位置差持续 ≤1 cm 的时间。超调为纵向峰值速度相对 0.20 m/s 的正超调。
 
-## 同步与部署
+|版本/工况|RMSE m|稳态 m|恢复 s|超调 %|单轮峰值 A|最大绝对 z3 A|参考导数峰值 A/s|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|v2.0 A|0.04120|0.04806|/|4.15|0.1424|0.0702|1.025|
+|v2.0 B|0.09252|0.11014|/|14.05|0.2365|0.1606|2.443|
+|v2.0 C|0.05347|0.03816|/|2.36|0.1162|0.0912|0.599|
+|v2.0 D|0.04563|0.04802|6.75|14.18|0.1923|0.1129|1.610|
+|v2.0.1 A|0.03715|0.03691|/|2.18|0.1434|0.0437|1.073|
+|v2.0.1 B|0.07592|0.07377|/|3.83|0.2398|0.1122|1.923|
+|v2.0.1 C|0.04471|0.04158|/|3.32|0.1186|0.0709|0.616|
+|v2.0.1 D|0.04523|0.03686|0.45|**15.11**|0.1998|0.0836|1.890|
+|v2.2 A|0.02455|0.02416|/|2.55|0.1444|0.0569|1.095|
+|v2.2 B|0.05241|0.05015|/|4.11|0.2436|0.1659|2.354|
+|v2.2 C|0.02777|0.02554|/|1.84|0.1172|0.0800|0.638|
+|v2.2 D|0.03011|0.02420|0.15|13.43|0.2062|0.1016|1.885|
 
-目标主文件：`ubuntu@10.2.126.63:/home/ubuntu/ros_ws/src/blf_three_layer_1027_single/src/blf_three_layer_1027/control_app.py`。以下在 Git Bash 中从仓库根目录执行；远端需已有 ROS 环境，保持控制节点停止。先上传到独立目录，复测通过才替换。
+[完整 CSV](docs/exact_ablation_comparison.csv)：三版各完成 8000 帧，均未触发保护。v2.0 B 的 5–10 Hz 指标 0.29858 超过 0.10 A/s。v2.0.1 仅 D 超调 15.1089% 未满足 <15%，其他工况和电流约束通过。v2.2 四项工况均通过。无网络时外球截断次数记 0，不适用权重投影。
 
-```bash
-set -e
-host=ubuntu@10.2.126.63
-stage=$(ssh "$host" 'mktemp -d /home/ubuntu/whitebox.XXXXXXXX')
-scp -r ros_pi "$host:$stage/"
-sha256sum ros_pi/control_app.py
-ssh "$host" bash -s -- "$stage" <<'REMOTE'
-set -e
-source /opt/ros/noetic/setup.bash
-source /home/ubuntu/ros_ws/devel/setup.bash
-pkg=/home/ubuntu/ros_ws/src/blf_three_layer_1027_single
-dst=$pkg/src/blf_three_layer_1027/control_app.py
-cd "$1/ros_pi"
-python3 -B verify_whitebox.py
-python3 -B verify_serial_tx.py
-mkdir -p "$1/src/blf_three_layer_1027"
-cp control_app.py "$1/src/blf_three_layer_1027/"
-python3 -B -c 'import sys,runpy,blf_three_layer_1027 as p; p.__path__.insert(0,"."); sys.path.insert(0,"tests"); runpy.run_path("tests/test_core.py",run_name="__main__")'
-if fuser /dev/ttySerial; then exit 1; fi
-backup=$dst.bak_before_pure_whitebox_$(date +%Y%m%d_%H%M%S)
-test ! -e "$backup"
-install -m 0444 "$dst" "$backup"
-cp -a "$pkg/tests" "$1/tests_before"
-install -m 0664 tests/*.py "$pkg/tests/"
-install -m 0664 control_app.py "$dst.new"
-mv -T "$dst.new" "$dst"
-cmp control_app.py "$dst"
-sha256sum "$backup" "$dst"
-cd "$pkg"
-python3 -B -c 'from blf_three_layer_1027 import control_app as m; print(m.__file__); assert m.ROS_AVAILABLE and m.DYNAMICS_LABEL=="pure_whitebox"'
-REMOTE
-```
+以 v2.0.1 为分母，加入 RBF 使 A/B/C/D 的 RMSE 分别下降 33.93%、30.97%、37.90%、33.44%。按四工况等权均值计算，RMSE 下降 33.59%，稳态误差下降 34.40%，撤扰恢复时间缩短 66.67%。代价是各工况最大绝对 z3 的均值上升 30.30%，PWM 差分 RMS 均值上升 13.57%。这些是固定仿真条件下的成对差异，不代表实车或未见工况的增益。
+
+[0.30 m 纵向落后起步](docs/exact_ablation_offsets.csv)沿用原测试的 GroundPlant、5 s 直线工况。模式 0、3 均完成 100 帧，v2.0.1 峰值分别 0.5980、0.5673 A，低于 0.65 A。五模式静止与镜像 PWM 误差为零。
 
 ## 版本记录
 
@@ -76,5 +65,7 @@ REMOTE
 |---|---|---|---|
 | 2026-12-15 | `v1.2-before-pure-whitebox` | `ecce35c4bea71ca03f7cb8a22ce6991c1817693f216ac632510d69a6006c88de` | 线上备份基线；本地串口 7/7 |
 | 2026-12-15 | `v2.0-pure-whitebox` | `5cab850d4a32e3566ad5d5374d1a6cf690ee1e38c68e5e6a6d57132888691ae0` | 本地和树莓派：18/18，闭环 2000/2000，串口 7/7，ROS 包单测 52/52；正式路径导入通过 |
+| 2026-12-15 | `v2.0.1-exact-whitebox` | `a13addf5442cdca78f9db491e1c47c776654e5901f84bde2248f1f465151831a` | 本地单步 18/18、串口 7/7、核心 57/57；D 超调未达标，仅作消融 |
+| 2026-12-15 | `v2.2-l2-rbf-exact-lyapunov` | `0551565461a3a34e5d074768b952e0dae1311066b581d6bdfc76cc683fadaee7` | 本地复现四工况 8000 帧；线上完整方案保持不变 |
 
 每次改动聚焦一个问题，先运行本地回归，再在树莓派候选目录复测。部署后核对哈希和 ROS 导入，更新本表与对应的测试数据。检查 `git diff --cached` 后执行 `git commit` 和 `git push origin main`；发布时新增标签并推送对应标签。常规开发不重写已发布历史。需要回退时取对应标签的主文件和配套测试，按原版本验证流程恢复。
